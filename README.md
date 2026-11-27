@@ -4,6 +4,8 @@
 
 # MirvDesk Client
 
+[![Угостить разработчика кофе / Buy me a coffee](https://img.shields.io/badge/Support-Buy%20me%20a%20coffee-7055a5?style=flat-square&logo=buymeacoffee&logoColor=white)](https://mirv.top/support/)
+
 MirvDesk is a self-hosted remote desktop system built as an independent downstream of [RustDesk](https://github.com/rustdesk/rustdesk). The client stays close to upstream RustDesk for the remote-control engine and user interface while adding MirvDesk server discovery, accounts, personal address books, device groups, independent application identity and packaging.
 
 MirvDesk is not affiliated with or endorsed by RustDesk/Purslane.
@@ -138,4 +140,4 @@ RustDesk is developed by the RustDesk project/Purslane and is also distributed u
 
 Если проект оказался полезен, вы можете добровольно поддержать его развитие. / If this project is useful to you, you can voluntarily support its development.
 
-[![Угостить разработчика кофе / Buy me a coffee](https://img.shields.io/badge/Support-Buy%20me%20a%20coffee-7055a5?style=flat-square&logo=buymeacoffee&logoColor=white)](https://mirv.top/support/)
+[Страница поддержки / Support page](https://mirv.top/support/)
