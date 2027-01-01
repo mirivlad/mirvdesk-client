@@ -290,6 +290,10 @@ jobs:
           tar -xzf /tmp/frb.tgz -C /tmp flutter_rust_bridge_codegen
           sudo install -m 0755 /tmp/flutter_rust_bridge_codegen /usr/local/bin/flutter_rust_bridge_codegen
 
+      - name: Resolve Flutter packages for bridge codegen
+        working-directory: flutter
+        run: flutter pub get
+
       - name: Generate Rust bridge source
         run: |
           flutter_rust_bridge_codegen \
