@@ -8,6 +8,7 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'dart:convert';
 import '../utils/http_service.dart' as http;
+import 'session_auth.dart';
 
 class GroupModel {
   final RxBool groupLoading = false.obs;
@@ -22,6 +23,8 @@ class GroupModel {
   var initialized = false;
   var _cacheLoadOnceFlag = false;
   var _statusCode = 200;
+  var _responseBody = '';
+  var _requestToken = '';
 
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
@@ -54,8 +57,8 @@ class GroupModel {
     groupLoading.value = false;
     initialized = true;
     platformFFI.tryHandle({'name': LoadEvent.group});
-    if (_statusCode == 401) {
-      gFFI.userModel.reset(resetOther: true);
+    if (isInvalidSessionResponse(_statusCode, _responseBody)) {
+      gFFI.userModel.resetIfTokenCurrent(_requestToken, resetOther: true);
     } else {
       _saveCache();
     }
@@ -119,10 +122,12 @@ class GroupModel {
               'current': current.toString(),
               'pageSize': pageSize.toString(),
             });
+        _requestToken = bind.mainGetLocalOption(key: 'access_token');
         final resp = await http.get(uri, headers: getHttpHeaders());
         _statusCode = resp.statusCode;
+        _responseBody = decode_http_response(resp);
         Map<String, dynamic> json =
-            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeResp(_responseBody, resp.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }
@@ -177,10 +182,12 @@ class GroupModel {
               'accessible': '',
               'status': '1',
             });
+        _requestToken = bind.mainGetLocalOption(key: 'access_token');
         final resp = await http.get(uri, headers: getHttpHeaders());
         _statusCode = resp.statusCode;
+        _responseBody = decode_http_response(resp);
         Map<String, dynamic> json =
-            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeResp(_responseBody, resp.statusCode);
         if (json.containsKey('error')) {
           if (json['error'] == 'Admin required!' ||
               json['error']
@@ -242,11 +249,13 @@ class GroupModel {
             path: uri0.path,
             port: uri0.port,
             queryParameters: queryParameters);
+        _requestToken = bind.mainGetLocalOption(key: 'access_token');
         final resp = await http.get(uri, headers: getHttpHeaders());
         _statusCode = resp.statusCode;
+        _responseBody = decode_http_response(resp);
 
         Map<String, dynamic> json =
-            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeResp(_responseBody, resp.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }

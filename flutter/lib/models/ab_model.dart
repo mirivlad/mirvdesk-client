@@ -13,6 +13,7 @@ import 'package:bot_toast/bot_toast.dart';
 
 import '../utils/http_service.dart' as http;
 import '../common.dart';
+import 'session_auth.dart';
 
 final syncAbOption = 'sync-ab-with-recent-sessions';
 bool shouldSyncAb() {
@@ -217,31 +218,39 @@ class AbModel {
     }
   }
 
-  void _setListPullError(Object err, {required bool quiet, int? statusCode}) {
+  void _setListPullError(Object err,
+      {required bool quiet,
+      int? statusCode,
+      String? responseBody,
+      String? requestToken}) {
     if (!quiet) {
       _listPullError.value =
           '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
     }
-    if (statusCode == 401) {
-      gFFI.userModel.reset(resetOther: true);
+    if (isInvalidSessionResponse(statusCode, responseBody)) {
+      gFFI.userModel.resetIfTokenCurrent(requestToken ?? '', resetOther: true);
     }
   }
 
   Future<bool> _getAbSettings({required bool quiet}) async {
     int? statusCode;
+    String? responseBody;
+    String? requestToken;
     try {
       final api = "${await bind.mainGetApiServer()}/api/ab/settings";
+      requestToken = bind.mainGetLocalOption(key: 'access_token');
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       _setEmptyBody(headers);
       final resp = await http.post(Uri.parse(api), headers: headers);
       statusCode = resp.statusCode;
+      responseBody = decode_http_response(resp);
       if (statusCode == 404) {
         debugPrint("HTTP 404, api server doesn't support shared address book");
         return false;
       }
       Map<String, dynamic> json =
-          _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+          _jsonDecodeRespMap(responseBody, resp.statusCode);
       if (json.containsKey('error')) {
         throw json['error'];
       }
@@ -252,7 +261,11 @@ class AbModel {
       return true;
     } catch (err) {
       debugPrint('get ab settings err: ${err.toString()}');
-      _setListPullError(err, quiet: quiet, statusCode: statusCode);
+      _setListPullError(err,
+          quiet: quiet,
+          statusCode: statusCode,
+          responseBody: responseBody,
+          requestToken: requestToken);
     }
     return false;
   }
@@ -261,20 +274,24 @@ class AbModel {
   /// Returns `true` to continue init, `false` to stop after a real error.
   Future<bool> _getPersonalAbGuid({required bool quiet}) async {
     int? statusCode;
+    String? responseBody;
+    String? requestToken;
     try {
       final api = "${await bind.mainGetApiServer()}/api/ab/personal";
+      requestToken = bind.mainGetLocalOption(key: 'access_token');
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       _setEmptyBody(headers);
       final resp = await http.post(Uri.parse(api), headers: headers);
       statusCode = resp.statusCode;
+      responseBody = decode_http_response(resp);
       if (statusCode == 404) {
         debugPrint("HTTP 404, current api server is legacy mode");
         // Old server: keep `_personalAbGuid` null and continue in legacy mode.
         return true;
       }
       Map<String, dynamic> json =
-          _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+          _jsonDecodeRespMap(responseBody, resp.statusCode);
       if (json.containsKey('error')) {
         throw json['error'];
       }
@@ -286,7 +303,11 @@ class AbModel {
       return true;
     } catch (err) {
       debugPrint('get personal ab err: ${err.toString()}');
-      _setListPullError(err, quiet: quiet, statusCode: statusCode);
+      _setListPullError(err,
+          quiet: quiet,
+          statusCode: statusCode,
+          responseBody: responseBody,
+          requestToken: requestToken);
     }
     // Real error: stop the current pull.
     return false;
@@ -296,6 +317,8 @@ class AbModel {
       {required bool quiet}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/shared/profiles";
     int? statusCode;
+    String? responseBody;
+    String? requestToken;
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
@@ -312,18 +335,20 @@ class AbModel {
               'current': current.toString(),
               'pageSize': pageSize.toString(),
             });
+        requestToken = bind.mainGetLocalOption(key: 'access_token');
         var headers = getHttpHeaders();
         headers['Content-Type'] = "application/json";
         _setEmptyBody(headers);
         final resp = await http.post(uri, headers: headers);
         statusCode = resp.statusCode;
+        responseBody = decode_http_response(resp);
         if (statusCode == 404) {
           debugPrint(
               "HTTP 404, api server doesn't support shared address book");
           return false;
         }
         Map<String, dynamic> json =
-            _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeRespMap(responseBody, resp.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }
@@ -351,7 +376,11 @@ class AbModel {
       return true;
     } catch (err) {
       debugPrint('_getSharedAbProfiles err: ${err.toString()}');
-      _setListPullError(err, quiet: quiet, statusCode: statusCode);
+      _setListPullError(err,
+          quiet: quiet,
+          statusCode: statusCode,
+          responseBody: responseBody,
+          requestToken: requestToken);
     }
     return false;
   }
@@ -1009,20 +1038,24 @@ class LegacyAb extends BaseAb {
     bool ret = false;
     final api = "${await bind.mainGetApiServer()}/api/ab";
     int? statusCode;
+    String? responseBody;
+    String? requestToken;
     try {
+      requestToken = bind.mainGetLocalOption(key: 'access_token');
       var authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
       authHeaders['Accept-Encoding'] = "gzip";
       final resp = await http.get(Uri.parse(api), headers: authHeaders);
       statusCode = resp.statusCode;
-      if (resp.body.toLowerCase() == "null") {
+      responseBody = decode_http_response(resp);
+      if (responseBody.toLowerCase() == "null") {
         // normal reply, empty ab return null
         tags.clear();
         tagColors.clear();
         peers.clear();
-      } else if (resp.body.isNotEmpty) {
+      } else if (responseBody.isNotEmpty) {
         Map<String, dynamic> json =
-            _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeRespMap(responseBody, resp.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         } else if (json.containsKey('data')) {
@@ -1043,10 +1076,9 @@ class LegacyAb extends BaseAb {
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+      if (isInvalidSessionResponse(statusCode, responseBody)) {
+        gFFI.userModel
+            .resetIfTokenCurrent(requestToken ?? '', resetOther: true);
       }
     }
     return ret;
@@ -1432,6 +1464,8 @@ class Ab extends BaseAb {
   Future<bool> _fetchPeers(List<Peer> tmpPeers, {quiet = false}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/peers";
     int? statusCode;
+    String? responseBody;
+    String? requestToken;
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
@@ -1449,13 +1483,15 @@ class Ab extends BaseAb {
               'pageSize': pageSize.toString(),
               'ab': profile.guid,
             });
+        requestToken = bind.mainGetLocalOption(key: 'access_token');
         var headers = getHttpHeaders();
         headers['Content-Type'] = "application/json";
         _setEmptyBody(headers);
         final resp = await http.post(uri, headers: headers);
         statusCode = resp.statusCode;
+        responseBody = decode_http_response(resp);
         Map<String, dynamic> json =
-            _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeRespMap(responseBody, resp.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }
@@ -1487,10 +1523,9 @@ class Ab extends BaseAb {
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+      if (isInvalidSessionResponse(statusCode, responseBody)) {
+        gFFI.userModel
+            .resetIfTokenCurrent(requestToken ?? '', resetOther: true);
       }
     }
     return false;
@@ -1499,6 +1534,8 @@ class Ab extends BaseAb {
   Future<bool> _fetchTags(List<AbTag> tmpTags, {quiet = false}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/tags/${profile.guid}";
     int? statusCode;
+    String? responseBody;
+    String? requestToken;
     try {
       var uri0 = Uri.parse(api);
       var uri = Uri(
@@ -1507,13 +1544,14 @@ class Ab extends BaseAb {
         path: uri0.path,
         port: uri0.port,
       );
+      requestToken = bind.mainGetLocalOption(key: 'access_token');
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       _setEmptyBody(headers);
       final resp = await http.post(uri, headers: headers);
       statusCode = resp.statusCode;
-      List<dynamic> json =
-          _jsonDecodeRespList(decode_http_response(resp), resp.statusCode);
+      responseBody = decode_http_response(resp);
+      List<dynamic> json = _jsonDecodeRespList(responseBody, resp.statusCode);
       if (resp.statusCode != 200) {
         throw 'HTTP ${resp.statusCode}';
       }
@@ -1534,10 +1572,9 @@ class Ab extends BaseAb {
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+      if (isInvalidSessionResponse(statusCode, responseBody)) {
+        gFFI.userModel
+            .resetIfTokenCurrent(requestToken ?? '', resetOther: true);
       }
     }
     return false;

@@ -11,6 +11,7 @@ import '../common.dart';
 import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
+import 'session_auth.dart';
 
 bool refreshingUser = false;
 
@@ -39,6 +40,7 @@ class UserModel {
   }
 
   WeakReference<FFI> parent;
+  bool _sessionRenewalInFlight = false;
 
   UserModel(this.parent) {
     userName.listen((p0) {
@@ -48,6 +50,11 @@ class UserModel {
       //  For login success, should clear network error
       networkError.value = '';
     });
+    if (desktopType == null || desktopType == DesktopType.main) {
+      Timer.periodic(sessionRenewalInterval, (_) {
+        _renewSessionSilently();
+      });
+    }
   }
 
   void refreshCurrentUser() async {
@@ -82,11 +89,23 @@ class UserModel {
       }
       refreshingUser = false;
       final status = response.statusCode;
-      if (status == 401 || status == 400) {
-        reset(resetOther: status == 401);
+      final responseBody = decode_http_response(response);
+      final action = classifySessionResponse(status, responseBody);
+      if (action == SessionResponseAction.invalidSession) {
+        await resetIfTokenCurrent(token, resetOther: true);
         return;
       }
-      final data = json.decode(decode_http_response(response));
+      if (action != SessionResponseAction.success) {
+        final message = sessionErrorMessage(responseBody);
+        // A server-reported error hides the check-your-network tip; a proxy or
+        // non-JSON failure keeps it.
+        networkErrorFromServer.value = message != null;
+        if (message != null) {
+          throw message;
+        }
+        throw 'HTTP $status';
+      }
+      final data = json.decode(responseBody);
       final error = data['error'];
       if (error != null) {
         // The only failure known to come from the server itself, so the
@@ -145,6 +164,56 @@ class UserModel {
     userName.value = '';
     displayName.value = '';
     avatar.value = '';
+  }
+
+  Future<void> resetIfTokenCurrent(String requestToken,
+      {bool resetOther = false}) async {
+    final currentToken = bind.mainGetLocalOption(key: 'access_token');
+    if (!shouldInvalidateSession(requestToken, currentToken)) {
+      return;
+    }
+    await reset(resetOther: resetOther);
+  }
+
+  Future<void> _renewSessionSilently() async {
+    if (bind.isDisableAccount() || _sessionRenewalInFlight) {
+      return;
+    }
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    if (token.isEmpty) {
+      return;
+    }
+    _sessionRenewalInFlight = true;
+    try {
+      final url = await bind.mainGetApiServer();
+      final body = {
+        'id': await bind.mainGetMyId(),
+        'uuid': await bind.mainGetUuid()
+      };
+      final response =
+          await http.post(Uri.parse('$url/api/currentUser'), headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $token'
+      }, body: json.encode(body));
+      final responseBody = decode_http_response(response);
+      final action = classifySessionResponse(response.statusCode, responseBody);
+      if (action == SessionResponseAction.invalidSession) {
+        await resetIfTokenCurrent(token, resetOther: true);
+        return;
+      }
+      if (action == SessionResponseAction.success) {
+        final data = json.decode(responseBody);
+        if (data is Map<String, dynamic> &&
+            data['error'] == null &&
+            bind.mainGetLocalOption(key: 'access_token') == token) {
+          _parseAndUpdateUser(UserPayload.fromJson(data));
+        }
+      }
+    } catch (e) {
+      debugPrint('Background session renewal failed: $e');
+    } finally {
+      _sessionRenewalInFlight = false;
+    }
   }
 
   _parseAndUpdateUser(UserPayload user) {
