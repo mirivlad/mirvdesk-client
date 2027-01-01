@@ -48,6 +48,9 @@ class _FakeAbApi extends AbApi {
   Future<String> getApiServer() async => 'https://api.test';
 
   @override
+  String getLocalOption(String key) => '';
+
+  @override
   String getLocalFlutterOption(String key) => currentAbName;
 
   void queue(String path, Future<http.Response> response,
