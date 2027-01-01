@@ -776,10 +776,9 @@ Future<bool?> _openLoginDialog() async {
         case HttpType.kAuthResTypeToken:
           if (resp.access_token != null) {
             if (storeIfAccessToken) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
-              await bind.mainSetLocalOption(
-                  key: 'user_info', value: jsonEncode(resp.user ?? {}));
+              await gFFI.userModel.storeLoginSession(
+                  token: resp.access_token!,
+                  userInfo: jsonEncode(resp.user ?? {}));
             }
             if (close != null) {
               close(true);
@@ -923,7 +922,14 @@ Future<bool?> _openLoginDialog() async {
                     close(true);
 
                     if (resp != null) {
-                      handleLoginResponse(resp, false, null);
+                      if (resp.access_token != null) {
+                        await gFFI.userModel.storeLoginSession(
+                            token: resp.access_token!,
+                            userInfo: resp.user != null
+                                ? jsonEncode(resp.user!)
+                                : null);
+                      }
+                      await handleLoginResponse(resp, false, null);
                     }
                   },
                 ),
@@ -1026,8 +1032,11 @@ Future<bool?> verificationCodeDialog(
         switch (resp.type) {
           case HttpType.kAuthResTypeToken:
             if (resp.access_token != null) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
+              await gFFI.userModel.storeLoginSession(
+                  token: resp.access_token!,
+                  userInfo: resp.user != null
+                      ? jsonEncode(resp.user!)
+                      : null);
               close(true);
               return;
             }

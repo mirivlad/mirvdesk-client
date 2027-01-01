@@ -15,6 +15,35 @@ import 'session_auth.dart';
 
 bool refreshingUser = false;
 
+class UserApi {
+  const UserApi();
+
+  bool isDisableAccount() => bind.isDisableAccount();
+  String getLocalOption(String key) => bind.mainGetLocalOption(key: key);
+  Future<void> setLocalOption(String key, String value) async {
+    await bind.mainSetLocalOption(key: key, value: value);
+  }
+
+  Future<String> getApiServer() => bind.mainGetApiServer();
+  Future<String> getMyId() => bind.mainGetMyId();
+  Future<String> getUuid() => bind.mainGetUuid();
+
+  Future<http.Response> post(Uri uri,
+      {Map<String, String>? headers, Object? body}) {
+    return http.post(uri, headers: headers, body: body);
+  }
+
+  Future<void> resetOtherModels() async {
+    await gFFI.abModel.reset();
+    await gFFI.groupModel.reset();
+  }
+
+  Future<void> updateOtherModels() => UserModel.updateOtherModels();
+  String translateText(String key) => translate(key);
+  String showLoading(String text) => gFFI.dialogManager.showLoading(text);
+  void dismissByTag(String tag) => gFFI.dialogManager.dismissByTag(tag);
+}
+
 class UserModel {
   final RxString userName = ''.obs;
   final RxString displayName = ''.obs;
@@ -40,8 +69,11 @@ class UserModel {
   }
 
   WeakReference<FFI> parent;
+  final UserApi _api;
+  Future<void> _authQueue = Future<void>.value();
+  int _authGeneration = 0;
 
-  UserModel(this.parent) {
+  UserModel(this.parent, {UserApi api = const UserApi()}) : _api = api {
     userName.listen((p0) {
       // When user name becomes empty, show login button
       // When user name becomes non-empty:
@@ -51,31 +83,34 @@ class UserModel {
     });
   }
 
+  Future<void> _enqueueAuth(Future<void> Function() action) {
+    final result = _authQueue.then((_) => action());
+    _authQueue = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
   bool _isCurrentToken(String token) =>
       token.isNotEmpty &&
-      bind.mainGetLocalOption(key: 'access_token') == token;
+      _api.getLocalOption('access_token') == token;
 
-  void refreshCurrentUser() async {
-    if (bind.isDisableAccount()) return;
+  Future<void> refreshCurrentUser() async {
+    if (_api.isDisableAccount()) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
-    final token = bind.mainGetLocalOption(key: 'access_token');
+    final token = _api.getLocalOption('access_token');
     if (token == '') {
-      await updateOtherModels();
+      await _api.updateOtherModels();
       return;
     }
     _updateLocalUserInfo();
-    final url = await bind.mainGetApiServer();
-    final body = {
-      'id': await bind.mainGetMyId(),
-      'uuid': await bind.mainGetUuid()
-    };
+    final url = await _api.getApiServer();
+    final body = {'id': await _api.getMyId(), 'uuid': await _api.getUuid()};
     if (refreshingUser) return;
     try {
       refreshingUser = true;
       final http.Response response;
       try {
-        response = await http.post(Uri.parse('$url/api/currentUser'),
+        response = await _api.post(Uri.parse('$url/api/currentUser'),
             headers: {
               'Content-Type': 'application/json',
               'Authorization': 'Bearer $token'
@@ -130,13 +165,17 @@ class UserModel {
     } finally {
       refreshingUser = false;
       if (_isCurrentToken(token)) {
-        await updateOtherModels();
+        await _api.updateOtherModels();
       }
     }
   }
 
   static Map<String, dynamic>? getLocalUserInfo() {
     final userInfo = bind.mainGetLocalOption(key: 'user_info');
+    return _decodeUserInfo(userInfo);
+  }
+
+  static Map<String, dynamic>? _decodeUserInfo(String userInfo) {
     if (userInfo == '') {
       return null;
     }
@@ -149,7 +188,7 @@ class UserModel {
   }
 
   _updateLocalUserInfo() {
-    final userInfo = getLocalUserInfo();
+    final userInfo = _decodeUserInfo(_api.getLocalOption('user_info'));
     if (userInfo != null) {
       userName.value = (userInfo['name'] ?? '').toString();
       displayName.value = (userInfo['display_name'] ?? '').toString();
@@ -157,36 +196,64 @@ class UserModel {
     }
   }
 
-  Future<void> reset({bool resetOther = false}) async {
-    await bind.mainSetLocalOption(key: 'access_token', value: '');
-    await bind.mainSetLocalOption(key: 'user_info', value: '');
-    if (resetOther) {
-      await gFFI.abModel.reset();
-      await gFFI.groupModel.reset();
-    }
-    userName.value = '';
-    displayName.value = '';
-    avatar.value = '';
+  Future<void> _enqueueReset({String? onlyIfToken, required bool resetOther}) {
+    return _enqueueAuth(() async {
+      var expectedToken = _api.getLocalOption('access_token');
+      if (onlyIfToken != null &&
+          !shouldInvalidateSession(onlyIfToken, expectedToken)) {
+        return;
+      }
+      final generation = ++_authGeneration;
+      bool current() =>
+          generation == _authGeneration &&
+          _api.getLocalOption('access_token') == expectedToken;
+      if (!current()) return;
+      await _api.setLocalOption('access_token', '');
+      expectedToken = '';
+      if (!current()) return;
+      await _api.setLocalOption('user_info', '');
+      if (!current()) return;
+      if (resetOther) {
+        await _api.resetOtherModels();
+        if (!current()) return;
+      }
+      userName.value = '';
+      displayName.value = '';
+      avatar.value = '';
+    });
+  }
+
+  Future<void> reset({bool resetOther = false}) {
+    return _enqueueReset(onlyIfToken: null, resetOther: resetOther);
   }
 
   Future<void> resetIfTokenCurrent(String requestToken,
-      {bool resetOther = false}) async {
-    final currentToken = bind.mainGetLocalOption(key: 'access_token');
-    if (!shouldInvalidateSession(requestToken, currentToken)) {
-      return;
-    }
-    await reset(resetOther: resetOther);
+      {bool resetOther = false}) {
+    return _enqueueReset(onlyIfToken: requestToken, resetOther: resetOther);
+  }
+
+  Future<void> storeLoginSession(
+      {required String token, String? userInfo}) {
+    return _enqueueAuth(() async {
+      final generation = ++_authGeneration;
+      await _api.setLocalOption('access_token', token);
+      if (generation != _authGeneration) return;
+      if (userInfo != null) {
+        await _api.setLocalOption('user_info', userInfo);
+      }
+    });
   }
 
   _parseAndUpdateUser(UserPayload user) {
+    _authGeneration++;
     userName.value = user.name;
     displayName.value = user.displayName;
     avatar.value = user.avatar;
     isAdmin.value = user.isAdmin;
-    bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
+    _api.setLocalOption('user_info', jsonEncode(user));
     if (isWeb) {
       // ugly here, tmp solution
-      bind.mainSetLocalOption(key: 'verifier', value: user.verifier ?? '');
+      _api.setLocalOption('verifier', user.verifier ?? '');
     }
   }
 
@@ -199,24 +266,32 @@ class UserModel {
   }
 
   Future<void> logOut({String? apiServer}) async {
-    final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
+    final tag = _api.showLoading(_api.translateText('Waiting'));
+    final logoutToken = _api.getLocalOption('access_token');
     try {
-      final url = apiServer ?? await bind.mainGetApiServer();
-      final authHeaders = getHttpHeaders();
-      authHeaders['Content-Type'] = "application/json";
-      await http
+      final url = apiServer ?? await _api.getApiServer();
+      final token = _api.getLocalOption('access_token');
+      final authHeaders = {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'application/json'
+      };
+      await _api
           .post(Uri.parse('$url/api/logout'),
               body: jsonEncode({
-                'id': await bind.mainGetMyId(),
-                'uuid': await bind.mainGetUuid(),
+                'id': await _api.getMyId(),
+                'uuid': await _api.getUuid(),
               }),
               headers: authHeaders)
           .timeout(Duration(seconds: 2));
     } catch (e) {
       debugPrint("request /api/logout failed: err=$e");
     } finally {
-      await reset(resetOther: true);
-      gFFI.dialogManager.dismissByTag(tag);
+      if (logoutToken.isEmpty) {
+        await reset(resetOther: true);
+      } else {
+        await resetIfTokenCurrent(logoutToken, resetOther: true);
+      }
+      _api.dismissByTag(tag);
     }
   }
 

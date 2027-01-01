@@ -167,15 +167,20 @@ jobs:
             lib/models/user_model.dart \
             lib/models/ab_model.dart \
             lib/models/group_model.dart \
+            lib/common/widgets/login.dart \
             test/session_auth_test.dart \
-            test/group_model_session_test.dart
+            test/group_model_session_test.dart \
+            test/ab_model_session_test.dart \
+            test/user_model_session_test.dart
 
       - name: Flutter regression tests
         working-directory: flutter
         run: |
           flutter test \
             test/session_auth_test.dart \
-            test/group_model_session_test.dart
+            test/group_model_session_test.dart \
+            test/ab_model_session_test.dart \
+            test/user_model_session_test.dart
 
       - name: Flutter app bundle build check
         working-directory: flutter
