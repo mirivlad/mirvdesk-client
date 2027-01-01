@@ -18,6 +18,8 @@ class _FakeUserApi extends UserApi {
     'user_info': '{"name":"alice","display_name":"Alice","status":1}',
   };
   Completer<void>? clearTokenGate;
+  Completer<void>? userInfoGate;
+  Completer<void>? userInfoWriteStarted;
   Completer<void>? getApiServerGate;
   Future<http.Response> Function(
       Uri uri, Map<String, String>? headers, Object? body)? onPost;
@@ -39,6 +41,14 @@ class _FakeUserApi extends UserApi {
   Future<void> setLocalOption(String key, String value) async {
     if (key == 'access_token' && value.isEmpty && clearTokenGate != null) {
       await clearTokenGate!.future;
+    }
+    if (key == 'user_info' &&
+        value.isNotEmpty &&
+        userInfoGate != null) {
+      if (userInfoWriteStarted != null && !userInfoWriteStarted!.isCompleted) {
+        userInfoWriteStarted!.complete();
+      }
+      await userInfoGate!.future;
     }
     storage[key] = value;
   }
@@ -151,6 +161,36 @@ void main() {
     expect(api.storage['access_token'], 'token-b');
     expect(model.userName.value, 'bob');
     expect(api.resetOtherCalls, 0);
+  });
+
+  test('refresh A response during login B transition is ignored', () async {
+    final refreshResponse = Completer<http.Response>();
+    final refreshStarted = Completer<void>();
+    api.onPost = (uri, headers, body) {
+      if (!refreshStarted.isCompleted) refreshStarted.complete();
+      return refreshResponse.future;
+    };
+    final refresh = model.refreshCurrentUser();
+    await refreshStarted.future;
+
+    api.userInfoGate = Completer<void>();
+    api.userInfoWriteStarted = Completer<void>();
+    final login = model.storeLoginSession(
+        token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
+    await api.userInfoWriteStarted!.future;
+    expect(api.storage['access_token'], 'token-a');
+
+    refreshResponse.complete(
+        http.Response(jsonEncode({'name': 'alice', 'status': 1}), 200));
+    await refresh;
+    expect(api.updateOtherCalls, 0);
+    expect(model.userName.value, 'alice');
+
+    api.userInfoGate!.complete();
+    await login;
+    expect(api.storage['access_token'], 'token-b');
+    expect(api.storage['user_info'], contains('bob'));
+    expect(model.userName.value, 'bob');
   });
 
   test('login commit sets identity, token, storage and rebinds models',
