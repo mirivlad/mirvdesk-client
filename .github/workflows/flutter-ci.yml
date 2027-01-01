@@ -118,7 +118,14 @@ jobs:
         run: |
           cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
           cd $(dirname $(dirname $(which flutter)))
-          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if git apply --check flutter_3.24.4_dropdown_menu_enableFilter.diff; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          elif git apply --reverse --check flutter_3.24.4_dropdown_menu_enableFilter.diff; then
+            echo "Flutter dropdown patch already applied"
+          else
+            echo "Flutter dropdown patch does not match SDK state" >&2
+            exit 1
+          fi
 
       - name: Install Rust metadata toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
