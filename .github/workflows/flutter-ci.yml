@@ -294,7 +294,8 @@ jobs:
         run: |
           flutter_rust_bridge_codegen \
             --rust-input ./src/flutter_ffi.rs \
-            --dart-output /tmp/generated_bridge.dart \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --dart-root ./flutter \
             --no-build-runner
 
       - name: Setup vcpkg
