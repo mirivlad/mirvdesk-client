@@ -64,7 +64,7 @@ Future<void> _refreshClient(
 }
 
 void main() {
-  test('classifies real session failures and transient failures separately', () {
+  test('classifies only unambiguous structured auth failures', () {
     expect(
       classifySessionResponse(
           200, '{"name":"vladimir","display_name":"Vladimir"}'),
@@ -80,8 +80,20 @@ void main() {
       SessionResponseAction.invalidSession,
     );
     expect(
+      classifySessionResponse(401, '{"error":"missing bearer token"}'),
+      SessionResponseAction.invalidSession,
+    );
+    expect(
       classifySessionResponse(200, '{"error":"Invalid token"}'),
       SessionResponseAction.invalidSession,
+    );
+    expect(
+      classifySessionResponse(401, 'Unauthorized'),
+      SessionResponseAction.transientFailure,
+    );
+    expect(
+      classifySessionResponse(401, '{"error":"Unauthorized"}'),
+      SessionResponseAction.transientFailure,
     );
     expect(
       classifySessionResponse(401, '<html>Unauthorized proxy page</html>'),
@@ -107,6 +119,10 @@ void main() {
       classifySessionResponse(401, '{"error":"Admin required!"}'),
       SessionResponseAction.transientFailure,
     );
+    expect(isInvalidSessionResponse(401, null), isFalse);
+    expect(isInvalidSessionResponse(401, 'Unauthorized'), isFalse);
+    expect(isInvalidSessionResponse(400, '{"error":"Invalid token"}'),
+        isFalse);
   });
 
   test('stale auth failures do not clear a newer session token', () {
@@ -116,16 +132,25 @@ void main() {
     expect(shouldInvalidateSession('', 'token-a'), isFalse);
   });
 
-  test('session error parsing ignores proxy HTML and accepts server errors', () {
+  test('session error parsing requires a structured JSON error', () {
     expect(sessionErrorMessage('{"error":" invalid token "}'), 'invalid token');
-    expect(sessionErrorMessage('Unauthorized'), 'Unauthorized');
+    expect(sessionErrorMessage('Unauthorized'), isNull);
+    expect(sessionErrorMessage('{"error":42}'), isNull);
     expect(sessionErrorMessage('<html>blocked</html>'), isNull);
     expect(sessionErrorMessage(''), isNull);
   });
 
-  test('renewal interval runs before the server idle expiry', () {
-    expect(sessionRenewalInterval, lessThan(const Duration(days: 30)));
-    expect(sessionRenewalInterval, greaterThan(Duration.zero));
+  test('request guard attaches results to one generation and token', () {
+    final guard = SessionRequestGuard();
+    final oldRequest = guard.capture('token-a');
+    expect(guard.isCurrent(oldRequest, 'token-a'), isTrue);
+    expect(guard.isCurrent(oldRequest, 'token-b'), isFalse);
+
+    guard.invalidate();
+    expect(guard.isCurrent(oldRequest, 'token-a'), isFalse);
+    final newRequest = guard.capture('token-a');
+    expect(guard.isCurrent(newRequest, 'token-a'), isTrue);
+    expect(guard.isCurrent(newRequest, 'token-b'), isFalse);
   });
 
   test('concurrent refreshes keep the same valid session', () async {
@@ -149,18 +174,21 @@ void main() {
     storage['access_token'] = server.login();
     storage['user_info'] = '{"name":"vladimir"}';
 
-    // Normal active use slides the 30-day expiry across days.
+    // Real activity (not a background keepalive) slides the 30-day idle expiry.
     now = now.add(const Duration(days: 10));
+    server.now = now;
     await _refreshClient(server, storage);
     expect(storage['access_token'], startsWith('token-'));
 
-    // Client restart keeps the stored session and renews it.
+    // Client restart keeps the stored session and renews it on activity.
     now = now.add(const Duration(days: 20));
+    server.now = now;
     await _refreshClient(server, storage);
     expect(storage['access_token'], startsWith('token-'));
 
     // Temporary outage preserves the token for a later retry.
     now = now.add(const Duration(hours: 1));
+    server.now = now;
     server.unavailable = true;
     await expectLater(_refreshClient(server, storage), throwsStateError);
     expect(storage['access_token'], startsWith('token-'));
@@ -181,8 +209,9 @@ void main() {
       isFalse,
     );
 
-    // Idle beyond the sliding TTL is a real invalid session.
+    // Idle beyond the sliding TTL without real activity is a real invalid session.
     now = now.add(const Duration(days: 30, seconds: 1));
+    server.now = now;
     await _refreshClient(server, storage);
     expect(storage, isEmpty);
 

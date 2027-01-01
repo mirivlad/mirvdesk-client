@@ -40,7 +40,6 @@ class UserModel {
   }
 
   WeakReference<FFI> parent;
-  bool _sessionRenewalInFlight = false;
 
   UserModel(this.parent) {
     userName.listen((p0) {
@@ -50,12 +49,11 @@ class UserModel {
       //  For login success, should clear network error
       networkError.value = '';
     });
-    if (desktopType == null || desktopType == DesktopType.main) {
-      Timer.periodic(sessionRenewalInterval, (_) {
-        _renewSessionSilently();
-      });
-    }
   }
+
+  bool _isCurrentToken(String token) =>
+      token.isNotEmpty &&
+      bind.mainGetLocalOption(key: 'access_token') == token;
 
   void refreshCurrentUser() async {
     if (bind.isDisableAccount()) return;
@@ -84,10 +82,13 @@ class UserModel {
             },
             body: json.encode(body));
       } catch (e) {
-        networkError.value = e.toString();
+        if (_isCurrentToken(token)) {
+          networkError.value = e.toString();
+        }
         rethrow;
       }
       refreshingUser = false;
+      if (!_isCurrentToken(token)) return;
       final status = response.statusCode;
       final responseBody = decode_http_response(response);
       final action = classifySessionResponse(status, responseBody);
@@ -123,12 +124,14 @@ class UserModel {
       // retry. Anything not flagged above -- transport errors, non-JSON or
       // unexpected-schema bodies (e.g. a filter's block page) -- keeps the
       // check-your-network tip.
-      if (networkError.value.isEmpty) {
+      if (_isCurrentToken(token) && networkError.value.isEmpty) {
         networkError.value = e.toString();
       }
     } finally {
       refreshingUser = false;
-      await updateOtherModels();
+      if (_isCurrentToken(token)) {
+        await updateOtherModels();
+      }
     }
   }
 
@@ -173,47 +176,6 @@ class UserModel {
       return;
     }
     await reset(resetOther: resetOther);
-  }
-
-  Future<void> _renewSessionSilently() async {
-    if (bind.isDisableAccount() || _sessionRenewalInFlight) {
-      return;
-    }
-    final token = bind.mainGetLocalOption(key: 'access_token');
-    if (token.isEmpty) {
-      return;
-    }
-    _sessionRenewalInFlight = true;
-    try {
-      final url = await bind.mainGetApiServer();
-      final body = {
-        'id': await bind.mainGetMyId(),
-        'uuid': await bind.mainGetUuid()
-      };
-      final response =
-          await http.post(Uri.parse('$url/api/currentUser'), headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token'
-      }, body: json.encode(body));
-      final responseBody = decode_http_response(response);
-      final action = classifySessionResponse(response.statusCode, responseBody);
-      if (action == SessionResponseAction.invalidSession) {
-        await resetIfTokenCurrent(token, resetOther: true);
-        return;
-      }
-      if (action == SessionResponseAction.success) {
-        final data = json.decode(responseBody);
-        if (data is Map<String, dynamic> &&
-            data['error'] == null &&
-            bind.mainGetLocalOption(key: 'access_token') == token) {
-          _parseAndUpdateUser(UserPayload.fromJson(data));
-        }
-      }
-    } catch (e) {
-      debugPrint('Background session renewal failed: $e');
-    } finally {
-      _sessionRenewalInFlight = false;
-    }
   }
 
   _parseAndUpdateUser(UserPayload user) {
