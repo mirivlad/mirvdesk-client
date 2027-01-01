@@ -82,6 +82,65 @@ Future<bool> completeOidcLogin({
   }
 }
 
+Future<bool> commitOidcLoginAndClose({
+  required Map<String, dynamic> authBody,
+  required UserModel userModel,
+  required bool Function() isActive,
+  required void Function() closeDialog,
+}) async {
+  final committed = await completeOidcLogin(
+    authBody: authBody,
+    userModel: userModel,
+    isActive: isActive,
+  );
+  if (!committed || !isActive()) {
+    return false;
+  }
+  closeDialog();
+  return true;
+}
+
+Future<bool?> runLoginDialog({
+  required Future<bool?> Function() showDialog,
+  required Future<void> Function() closeAuth,
+  required Future<void> Function() updateModels,
+}) async {
+  bool? result;
+  try {
+    result = await showDialog();
+  } finally {
+    await closeAuth();
+  }
+  if (result != null) {
+    await updateModels();
+  }
+  return result;
+}
+
+Future<bool> storeLoginResponseSession({
+  required LoginResponse resp,
+  required UserModel userModel,
+}) async {
+  final token = resp.access_token;
+  final user = resp.user;
+  if (token == null ||
+      token.trim().isEmpty ||
+      user == null ||
+      user.name.trim().isEmpty) {
+    return false;
+  }
+  try {
+    return await userModel.storeLoginSession(
+      token: token,
+      user: user,
+      userInfo: jsonEncode(user),
+    );
+  } catch (e) {
+    debugPrint('Failed to store login session (${e.runtimeType})');
+    return false;
+  }
+}
+
 class _OidcProviderBranding {
   final String label;
   final String iconKey;
@@ -839,7 +898,8 @@ Future<bool?> _openLoginDialog() async {
 
   Future.delayed(Duration.zero, fetchLoginOptions);
 
-  final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
+  final Future<bool?> Function() showDialog = () =>
+      gFFI.dialogManager.show<bool>((setState, close, context) {
     username.addListener(() {
       if (usernameMsg != null) {
         setState(() => usernameMsg = null);
@@ -861,23 +921,22 @@ Future<bool?> _openLoginDialog() async {
         void Function([dynamic])? close) async {
       switch (resp.type) {
         case HttpType.kAuthResTypeToken:
-          if (resp.access_token != null) {
-            if (storeIfAccessToken) {
-              final stored = await gFFI.userModel.storeLoginSession(
-                  token: resp.access_token!,
-                  user: resp.user,
-                  userInfo: jsonEncode(resp.user ?? {}));
-              if (!stored) {
-                passwordMsg = "Failed, bad response from server";
-                return;
-              }
-            }
-            if (close != null) {
-              close(true);
-            }
+          if (resp.access_token == null || resp.access_token!.trim().isEmpty) {
+            passwordMsg = "Failed, bad response from server";
             return;
           }
-          break;
+          if (storeIfAccessToken) {
+            final stored = await storeLoginResponseSession(
+                resp: resp, userModel: gFFI.userModel);
+            if (!stored) {
+              passwordMsg = "Failed, bad response from server";
+              return;
+            }
+          }
+          if (close != null) {
+            close(true);
+          }
+          return;
         case HttpType.kAuthResTypeEmailCheck:
           bool? isEmailVerification;
           if (resp.tfa_type == null ||
@@ -1001,18 +1060,13 @@ Future<bool?> _openLoginDialog() async {
                   startAuth: oidcAuth.start,
                   cancelAuth: oidcAuth.cancelCurrent,
                   canStartAuth: oidcAuth.canStart,
-                  cbLogin: (authBody, isActive) async {
-                    final committed = await completeOidcLogin(
-                      authBody: authBody,
-                      userModel: gFFI.userModel,
-                      isActive: isActive,
-                    );
-                    if (!committed || !isActive()) {
-                      return false;
-                    }
-                    close(true);
-                    return true;
-                  },
+                  cbLogin: (authBody, isActive) =>
+                      commitOidcLoginAndClose(
+                    authBody: authBody,
+                    userModel: gFFI.userModel,
+                    isActive: isActive,
+                    closeDialog: () => close(true),
+                  ),
                 ),
               ],
             ),
@@ -1078,11 +1132,12 @@ Future<bool?> _openLoginDialog() async {
       onCancel: onDialogCancel,
       onSubmit: onLogin,
     );
-  }).whenComplete(oidcAuth.close);
-
-  if (res != null) {
-    await UserModel.updateOtherModels();
-  }
+  });
+  final res = await runLoginDialog(
+    showDialog: showDialog,
+    closeAuth: oidcAuth.close,
+    updateModels: UserModel.updateOtherModels,
+  );
 
   return res;
 }
@@ -1112,20 +1167,13 @@ Future<bool?> verificationCodeDialog(
 
         switch (resp.type) {
           case HttpType.kAuthResTypeToken:
-            if (resp.access_token != null) {
-              final stored = await gFFI.userModel.storeLoginSession(
-                  token: resp.access_token!,
-                  user: resp.user,
-                  userInfo: resp.user != null
-                      ? jsonEncode(resp.user!)
-                      : null);
-              if (stored) {
-                close(true);
-              } else {
-                errorText = "Failed, bad response from server";
-              }
+            final stored = await storeLoginResponseSession(
+                resp: resp, userModel: gFFI.userModel);
+            if (stored) {
+              close(true);
               return;
             }
+            errorText = "Failed, bad response from server";
             break;
           default:
             errorText = "Failed, bad response from server";

@@ -345,10 +345,15 @@ class UserModel {
 
       Future<void> rollback() async {
         try {
-          await _api.setLocalOption('access_token', previousToken);
+          // Keep the token cleared while restoring the profile so no
+          // intermediate state pairs one account's token with another's.
+          await _api.setLocalOption('access_token', '');
           await _api.setLocalOption('user_info', previousUserInfo);
           if (isWeb) {
             await _api.setLocalOption('verifier', previousVerifier);
+          }
+          if (previousToken.isNotEmpty) {
+            await _api.setLocalOption('access_token', previousToken);
           }
         } catch (_) {
           await clearPartial();
