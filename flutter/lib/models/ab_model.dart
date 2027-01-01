@@ -48,6 +48,7 @@ class AbApi {
   String get networkError => gFFI.userModel.networkError.value;
   String get userName => gFFI.userModel.userName.value;
   String get accessToken => bind.mainGetLocalOption(key: 'access_token');
+  String getLocalOption(String key) => bind.mainGetLocalOption(key: key);
   String getLocalFlutterOption(String key) =>
       bind.getLocalFlutterOption(k: key);
   Future<String> getApiServer() => bind.mainGetApiServer();
@@ -130,8 +131,8 @@ class AbModel {
   // Only handles peers add/remove
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
-  final sortTags = shouldSortTags().obs;
-  final filterByIntersection = filterAbTagByIntersection().obs;
+  late final RxBool sortTags;
+  late final RxBool filterByIntersection;
 
   var _syncAllFromRecent = true;
   var _syncFromRecentLock = false;
@@ -152,6 +153,9 @@ class AbModel {
   WeakReference<FFI> parent;
 
   AbModel(this.parent, {AbApi api = const AbApi()}) : _api = api {
+    sortTags = (_api.getLocalOption(sortAbTagsOption) == 'Y').obs;
+    filterByIntersection =
+        (_api.getLocalOption(filterAbTagOption) == 'Y').obs;
     addressbooks.clear();
     peersModel = Peers(
         name: PeersModelName.addressBook,
