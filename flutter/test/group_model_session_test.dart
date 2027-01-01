@@ -245,6 +245,64 @@ void main() {
     expect(model.users, isEmpty);
   });
 
+  test('old A loading does not block B pull and late A is ignored', () async {
+    final oldResponse = Completer<http.Response>();
+    api.pending['/api/device-group/accessible'] = [oldResponse.future];
+    final oldStarted = Completer<void>();
+    api.onRequest = (path, requestToken) {
+      if (!oldStarted.isCompleted) oldStarted.complete();
+    };
+    final oldPull = model.pull();
+    await oldStarted.future;
+    expect(model.groupLoading.value, isTrue);
+
+    // Commit B without an explicit GroupModel reset.
+    api.token = 'token-b';
+    api.name = 'bob';
+    api.onRequest = null;
+    final bResponse = Completer<http.Response>();
+    api.pending['/api/device-group/accessible'] = [bResponse.future];
+    final bPull = model.pull();
+    await Future<void>.delayed(Duration.zero);
+    expect(api.requests.where((r) => r.endsWith('@token-b')), isNotEmpty);
+    expect(model.groupLoading.value, isTrue);
+
+    oldResponse.complete(_jsonResponse({
+      'total': 1,
+      'data': [
+        {'name': 'A-group'}
+      ]
+    }));
+    await oldPull;
+    expect(model.groupLoading.value, isTrue);
+    expect(model.deviceGroups, isEmpty);
+
+    bResponse.complete(_jsonResponse({
+      'total': 1,
+      'data': [
+        {'name': 'B-group'}
+      ]
+    }));
+    await bPull;
+    expect(model.deviceGroups.map((e) => e.name), ['B-group']);
+    expect(model.users.map((e) => e.name), ['bob']);
+    expect(model.groupLoading.value, isFalse);
+
+    api.pending['/api/device-group/accessible'] = [
+      Future.value(_jsonResponse({
+        'total': 1,
+        'data': [
+          {'name': 'B2-group'}
+        ]
+      }))
+    ];
+    final requestCount = api.requests.length;
+    await model.pull(force: true);
+    expect(api.requests.length, greaterThan(requestCount));
+    expect(model.deviceGroups.map((e) => e.name), ['B2-group']);
+    expect(model.groupLoading.value, isFalse);
+  });
+
   test('successful pull applies data and saves cache for its token', () async {
     api.pending['/api/device-group/accessible'] = [
       Future.value(_jsonResponse({

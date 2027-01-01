@@ -18,13 +18,16 @@ class _FakeUserApi extends UserApi {
     'user_info': '{"name":"alice","display_name":"Alice","status":1}',
   };
   Completer<void>? clearTokenGate;
+  Completer<void>? getApiServerGate;
   Future<http.Response> Function(
       Uri uri, Map<String, String>? headers, Object? body)? onPost;
   int resetOtherCalls = 0;
   int updateOtherCalls = 0;
   final List<String> dismissed = [];
-  String? shownLoading;
+  final List<String> reboundTokens = [];
   final List<String> posts = [];
+  final List<Map<String, String>?> postHeaders = [];
+  String? shownLoading;
 
   @override
   bool isDisableAccount() => disabled;
@@ -41,7 +44,12 @@ class _FakeUserApi extends UserApi {
   }
 
   @override
-  Future<String> getApiServer() async => 'https://api.test';
+  Future<String> getApiServer() async {
+    if (getApiServerGate != null) {
+      await getApiServerGate!.future;
+    }
+    return 'https://api.test';
+  }
 
   @override
   Future<String> getMyId() async => 'id-1';
@@ -53,10 +61,16 @@ class _FakeUserApi extends UserApi {
   Future<http.Response> post(Uri uri,
       {Map<String, String>? headers, Object? body}) {
     posts.add(uri.path);
+    postHeaders.add(headers);
     if (onPost != null) {
       return onPost!(uri, headers, body);
     }
     return Future.value(http.Response('{}', 200));
+  }
+
+  @override
+  void rebindOtherModels(String token) {
+    reboundTokens.add(token);
   }
 
   @override
@@ -109,7 +123,6 @@ void main() {
     final refresh = model.refreshCurrentUser();
     await started.future;
 
-    model.getLoginResponseFromAuthBody(_loginBody('token-b', 'bob'));
     await model.storeLoginSession(
         token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
 
@@ -134,7 +147,6 @@ void main() {
     final refresh = model.refreshCurrentUser();
     await started.future;
 
-    model.getLoginResponseFromAuthBody(_loginBody('token-b', 'bob'));
     await model.storeLoginSession(
         token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
 
@@ -147,12 +159,22 @@ void main() {
     expect(api.resetOtherCalls, 0);
   });
 
-  test('new login during async reset is not cleared by old reset', () async {
+  test('login commit sets identity, token, storage and rebinds models',
+      () async {
+    await model.storeLoginSession(
+        token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
+    expect(api.storage['access_token'], 'token-b');
+    expect(api.storage['user_info'], contains('bob'));
+    expect(model.userName.value, 'bob');
+    expect(api.reboundTokens, ['', 'token-b']);
+    expect(api.resetOtherCalls, 0);
+  });
+
+  test('new login during async reset is committed after old reset', () async {
     api.clearTokenGate = Completer<void>();
     final reset = model.resetIfTokenCurrent('token-a', resetOther: true);
     await Future<void>.delayed(Duration.zero);
 
-    model.getLoginResponseFromAuthBody(_loginBody('token-b', 'bob'));
     final login = model.storeLoginSession(
         token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
     api.clearTokenGate!.complete();
@@ -161,7 +183,8 @@ void main() {
     expect(api.storage['access_token'], 'token-b');
     expect(api.storage['user_info'], contains('bob'));
     expect(model.userName.value, 'bob');
-    expect(api.resetOtherCalls, 0);
+    expect(api.resetOtherCalls, 1);
+    expect(api.reboundTokens, ['', '', 'token-b']);
   });
 
   test('old reset queued after new login does not clear B', () async {
@@ -172,7 +195,9 @@ void main() {
 
     expect(api.storage['access_token'], 'token-b');
     expect(api.storage['user_info'], contains('bob'));
+    expect(model.userName.value, 'bob');
     expect(api.resetOtherCalls, 0);
+    expect(api.reboundTokens, ['', 'token-b']);
   });
 
   test('stale resetIfTokenCurrent ignores a newer token', () async {
@@ -184,37 +209,78 @@ void main() {
     expect(api.resetOtherCalls, 0);
   });
 
-  test('logout during new login keeps B; normal logout clears A', () async {
+  test('logout waiting for API server does not revoke or clear new login B',
+      () async {
+    api.getApiServerGate = Completer<void>();
+    final logout = model.logOut();
+    await Future<void>.delayed(Duration.zero);
+
+    await model.storeLoginSession(
+        token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
+    api.getApiServerGate!.complete();
+    await logout;
+
+    expect(api.storage['access_token'], 'token-b');
+    expect(model.userName.value, 'bob');
+    expect(api.postHeaders, isEmpty);
+    expect(api.resetOtherCalls, 0);
+    expect(api.reboundTokens.last, 'token-b');
+    expect(api.dismissed, ['loading-tag']);
+  });
+
+  test('empty-token logout race does not clear new login B', () async {
+    api.storage['access_token'] = '';
+    api.storage['user_info'] = '{"name":"alice"}';
+    api.getApiServerGate = Completer<void>();
+    final logout = model.logOut();
+    await Future<void>.delayed(Duration.zero);
+
+    await model.storeLoginSession(
+        token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
+    api.getApiServerGate!.complete();
+    await logout;
+
+    expect(api.storage['access_token'], 'token-b');
+    expect(model.userName.value, 'bob');
+    expect(api.postHeaders, isEmpty);
+    expect(api.resetOtherCalls, 0);
+    expect(api.dismissed, ['loading-tag']);
+  });
+
+  test('logout request keeps captured A while login B completes', () async {
     final response = Completer<http.Response>();
     final started = Completer<void>();
     api.onPost = (uri, headers, body) {
-      if (uri.path == '/api/logout' && !started.isCompleted) {
-        started.complete();
-      }
+      if (!started.isCompleted) started.complete();
       return response.future;
     };
     final logout = model.logOut();
     await started.future;
 
-    model.getLoginResponseFromAuthBody(_loginBody('token-b', 'bob'));
     await model.storeLoginSession(
         token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
     response.complete(http.Response('{"ok":true}', 200));
     await logout;
 
+    expect(api.postHeaders.single?['Authorization'], 'Bearer token-a');
     expect(api.storage['access_token'], 'token-b');
     expect(model.userName.value, 'bob');
     expect(api.resetOtherCalls, 0);
     expect(api.dismissed, ['loading-tag']);
+  });
 
-    api.onPost = null;
+  test('normal logout sends captured token and clears local session',
+      () async {
     api.storage['access_token'] = 'token-c';
     api.storage['user_info'] = '{"name":"carol"}';
     model.userName.value = 'carol';
     await model.logOut();
+
+    expect(api.postHeaders.single?['Authorization'], 'Bearer token-c');
     expect(api.storage['access_token'], isEmpty);
     expect(api.storage['user_info'], isEmpty);
     expect(model.userName.value, isEmpty);
     expect(api.resetOtherCalls, 1);
+    expect(api.dismissed, ['loading-tag']);
   });
 }

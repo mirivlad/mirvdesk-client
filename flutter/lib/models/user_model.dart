@@ -33,6 +33,11 @@ class UserApi {
     return http.post(uri, headers: headers, body: body);
   }
 
+  void rebindOtherModels(String token) {
+    gFFI.abModel.onAuthSessionChanged(token);
+    gFFI.groupModel.onAuthSessionChanged(token);
+  }
+
   Future<void> resetOtherModels() async {
     await gFFI.abModel.reset();
     await gFFI.groupModel.reset();
@@ -93,6 +98,36 @@ class UserModel {
       token.isNotEmpty &&
       _api.getLocalOption('access_token') == token;
 
+  bool _isCurrentAuth(int generation, String token) =>
+      generation == _authGeneration && _isCurrentToken(token);
+
+  UserPayload? _parseUserInfoPayload(String? userInfo) {
+    if (userInfo == null || userInfo.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(userInfo);
+      if (decoded is Map<String, dynamic>) {
+        return UserPayload.fromJson(decoded);
+      }
+    } catch (e) {
+      debugPrint('Failed to parse user info: $e');
+    }
+    return null;
+  }
+
+  void _applyIdentity(UserPayload user) {
+    userName.value = user.name;
+    displayName.value = user.displayName;
+    avatar.value = user.avatar;
+    isAdmin.value = user.isAdmin;
+  }
+
+  void _clearIdentity() {
+    userName.value = '';
+    displayName.value = '';
+    avatar.value = '';
+    isAdmin.value = false;
+  }
+
   Future<void> refreshCurrentUser() async {
     if (_api.isDisableAccount()) return;
     networkError.value = '';
@@ -102,9 +137,12 @@ class UserModel {
       await _api.updateOtherModels();
       return;
     }
+    final authGeneration = _authGeneration;
+    bool current() => _isCurrentAuth(authGeneration, token);
     _updateLocalUserInfo();
     final url = await _api.getApiServer();
     final body = {'id': await _api.getMyId(), 'uuid': await _api.getUuid()};
+    if (!current()) return;
     if (refreshingUser) return;
     try {
       refreshingUser = true;
@@ -117,13 +155,13 @@ class UserModel {
             },
             body: json.encode(body));
       } catch (e) {
-        if (_isCurrentToken(token)) {
+        if (current()) {
           networkError.value = e.toString();
         }
         rethrow;
       }
       refreshingUser = false;
-      if (!_isCurrentToken(token)) return;
+      if (!current()) return;
       final status = response.statusCode;
       final responseBody = decode_http_response(response);
       final action = classifySessionResponse(status, responseBody);
@@ -152,19 +190,19 @@ class UserModel {
       }
 
       final user = UserPayload.fromJson(data);
-      _parseAndUpdateUser(user);
+      await _commitUserProfile(token, authGeneration, user);
     } catch (e) {
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
       // unexpected-schema bodies (e.g. a filter's block page) -- keeps the
       // check-your-network tip.
-      if (_isCurrentToken(token) && networkError.value.isEmpty) {
+      if (current() && networkError.value.isEmpty) {
         networkError.value = e.toString();
       }
     } finally {
       refreshingUser = false;
-      if (_isCurrentToken(token)) {
+      if (current()) {
         await _api.updateOtherModels();
       }
     }
@@ -196,30 +234,53 @@ class UserModel {
     }
   }
 
-  Future<void> _enqueueReset({String? onlyIfToken, required bool resetOther}) {
+  Future<void> _commitUserProfile(
+      String token, int authGeneration, UserPayload user) {
     return _enqueueAuth(() async {
-      var expectedToken = _api.getLocalOption('access_token');
-      if (onlyIfToken != null &&
-          !shouldInvalidateSession(onlyIfToken, expectedToken)) {
+      if (!_isCurrentAuth(authGeneration, token)) return;
+      await _api.setLocalOption('user_info', jsonEncode(user));
+      if (!_isCurrentAuth(authGeneration, token)) return;
+      if (isWeb) {
+        await _api.setLocalOption('verifier', user.verifier ?? '');
+        if (!_isCurrentAuth(authGeneration, token)) return;
+      }
+      if (!_isCurrentAuth(authGeneration, token)) return;
+      _applyIdentity(user);
+    });
+  }
+
+  Future<void> _enqueueReset({
+    String? onlyIfToken,
+    bool exactToken = false,
+    int? expectedGeneration,
+    required bool resetOther,
+  }) {
+    return _enqueueAuth(() async {
+      final currentToken = _api.getLocalOption('access_token');
+      if (expectedGeneration != null && _authGeneration != expectedGeneration) {
         return;
       }
+      if (onlyIfToken != null) {
+        if (exactToken) {
+          if (currentToken != onlyIfToken) return;
+        } else if (!shouldInvalidateSession(onlyIfToken, currentToken)) {
+          return;
+        }
+      }
       final generation = ++_authGeneration;
-      bool current() =>
-          generation == _authGeneration &&
-          _api.getLocalOption('access_token') == expectedToken;
-      if (!current()) return;
+      _api.rebindOtherModels('');
+      bool valid() => generation == _authGeneration;
+      if (!valid()) return;
       await _api.setLocalOption('access_token', '');
-      expectedToken = '';
-      if (!current()) return;
+      if (!valid() || _api.getLocalOption('access_token') != '') return;
       await _api.setLocalOption('user_info', '');
-      if (!current()) return;
+      if (!valid() || _api.getLocalOption('access_token') != '') return;
       if (resetOther) {
         await _api.resetOtherModels();
-        if (!current()) return;
+        if (!valid() || _api.getLocalOption('access_token') != '') return;
       }
-      userName.value = '';
-      displayName.value = '';
-      avatar.value = '';
+      if (!valid()) return;
+      _clearIdentity();
     });
   }
 
@@ -232,29 +293,45 @@ class UserModel {
     return _enqueueReset(onlyIfToken: requestToken, resetOther: resetOther);
   }
 
-  Future<void> storeLoginSession(
-      {required String token, String? userInfo}) {
-    return _enqueueAuth(() async {
-      final generation = ++_authGeneration;
-      await _api.setLocalOption('access_token', token);
-      if (generation != _authGeneration) return;
-      if (userInfo != null) {
-        await _api.setLocalOption('user_info', userInfo);
-      }
-    });
+  Future<void> _resetForLogout(
+      String logoutToken, int logoutGeneration,
+      {bool resetOther = false}) {
+    return _enqueueReset(
+      onlyIfToken: logoutToken,
+      exactToken: true,
+      expectedGeneration: logoutGeneration,
+      resetOther: resetOther,
+    );
   }
 
-  _parseAndUpdateUser(UserPayload user) {
-    _authGeneration++;
-    userName.value = user.name;
-    displayName.value = user.displayName;
-    avatar.value = user.avatar;
-    isAdmin.value = user.isAdmin;
-    _api.setLocalOption('user_info', jsonEncode(user));
-    if (isWeb) {
-      // ugly here, tmp solution
-      _api.setLocalOption('verifier', user.verifier ?? '');
-    }
+  Future<void> storeLoginSession(
+      {required String token, String? userInfo, UserPayload? user}) {
+    final parsedUser = user ?? _parseUserInfoPayload(userInfo);
+    final encodedInfo =
+        userInfo ?? (parsedUser != null ? jsonEncode(parsedUser) : null);
+    return _enqueueAuth(() async {
+      final generation = ++_authGeneration;
+      _api.rebindOtherModels('');
+      bool valid() => generation == _authGeneration;
+      if (!valid()) return;
+      if (encodedInfo != null) {
+        await _api.setLocalOption('user_info', encodedInfo);
+        if (!valid()) return;
+        if (isWeb && parsedUser != null) {
+          await _api.setLocalOption('verifier', parsedUser.verifier ?? '');
+          if (!valid()) return;
+        }
+      }
+      if (!valid()) return;
+      await _api.setLocalOption('access_token', token);
+      if (!valid() || _api.getLocalOption('access_token') != token) return;
+      if (parsedUser != null) {
+        _applyIdentity(parsedUser);
+      } else {
+        _clearIdentity();
+      }
+      _api.rebindOtherModels(token);
+    });
   }
 
   // update ab and group status
@@ -268,29 +345,31 @@ class UserModel {
   Future<void> logOut({String? apiServer}) async {
     final tag = _api.showLoading(_api.translateText('Waiting'));
     final logoutToken = _api.getLocalOption('access_token');
+    final logoutGeneration = _authGeneration;
+    bool unchanged() =>
+        logoutGeneration == _authGeneration &&
+        _api.getLocalOption('access_token') == logoutToken;
     try {
       final url = apiServer ?? await _api.getApiServer();
-      final token = _api.getLocalOption('access_token');
-      final authHeaders = {
-        'Authorization': 'Bearer $token',
-        'Content-Type': 'application/json'
-      };
-      await _api
-          .post(Uri.parse('$url/api/logout'),
-              body: jsonEncode({
-                'id': await _api.getMyId(),
-                'uuid': await _api.getUuid(),
-              }),
-              headers: authHeaders)
-          .timeout(Duration(seconds: 2));
+      if (logoutToken.isNotEmpty && unchanged()) {
+        final authHeaders = {
+          'Authorization': 'Bearer $logoutToken',
+          'Content-Type': 'application/json'
+        };
+        final id = await _api.getMyId();
+        final uuid = await _api.getUuid();
+        if (unchanged()) {
+          await _api
+              .post(Uri.parse('$url/api/logout'),
+                  body: jsonEncode({'id': id, 'uuid': uuid}),
+                  headers: authHeaders)
+              .timeout(Duration(seconds: 2));
+        }
+      }
     } catch (e) {
       debugPrint("request /api/logout failed: err=$e");
     } finally {
-      if (logoutToken.isEmpty) {
-        await reset(resetOther: true);
-      } else {
-        await resetIfTokenCurrent(logoutToken, resetOther: true);
-      }
+      await _resetForLogout(logoutToken, logoutGeneration, resetOther: true);
       _api.dismissByTag(tag);
     }
   }
@@ -329,12 +408,6 @@ class UserModel {
     } catch (e) {
       debugPrint("login: jsonDecode LoginResponse failed: ${e.toString()}");
       rethrow;
-    }
-
-    final isLogInDone = loginResponse.type == HttpType.kAuthResTypeToken &&
-        loginResponse.access_token != null;
-    if (isLogInDone && loginResponse.user != null) {
-      _parseAndUpdateUser(loginResponse.user!);
     }
 
     return loginResponse;

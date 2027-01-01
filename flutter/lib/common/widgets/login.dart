@@ -778,6 +778,7 @@ Future<bool?> _openLoginDialog() async {
             if (storeIfAccessToken) {
               await gFFI.userModel.storeLoginSession(
                   token: resp.access_token!,
+                  user: resp.user,
                   userInfo: jsonEncode(resp.user ?? {}));
             }
             if (close != null) {
@@ -925,6 +926,7 @@ Future<bool?> _openLoginDialog() async {
                       if (resp.access_token != null) {
                         await gFFI.userModel.storeLoginSession(
                             token: resp.access_token!,
+                            user: resp.user,
                             userInfo: resp.user != null
                                 ? jsonEncode(resp.user!)
                                 : null);
@@ -1034,6 +1036,7 @@ Future<bool?> verificationCodeDialog(
             if (resp.access_token != null) {
               await gFFI.userModel.storeLoginSession(
                   token: resp.access_token!,
+                  user: resp.user,
                   userInfo: resp.user != null
                       ? jsonEncode(resp.user!)
                       : null);

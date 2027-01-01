@@ -67,6 +67,9 @@ class GroupModel {
   WeakReference<FFI> parent;
   final GroupApi _api;
   final SessionRequestGuard _sessionGuard = SessionRequestGuard();
+  String? _boundToken;
+  SessionRequest? _activePull;
+  SessionRequest? _loadingRequest;
   var initialized = false;
   var _cacheLoadOnceFlag = false;
 
@@ -86,15 +89,48 @@ class GroupModel {
   bool _isCurrent(SessionRequest request) =>
       _sessionGuard.isCurrent(request, _api.accessToken);
 
+  void _clearSessionState() {
+    _activePull = null;
+    _loadingRequest = null;
+    groupLoading.value = false;
+    initialized = false;
+    groupLoadError.value = '';
+    deviceGroups.clear();
+    users.clear();
+    peers.clear();
+    selectedAccessibleItemName.value = '';
+  }
+
+  void _ensureBoundToken(String token) {
+    if (_boundToken == token) return;
+    _sessionGuard.invalidate();
+    _boundToken = token;
+    _clearSessionState();
+  }
+
+  void onAuthSessionChanged(String token) {
+    _sessionGuard.invalidate();
+    _boundToken = token;
+    _clearSessionState();
+  }
+
   Future<void> pull({force = true, quiet = false}) async {
+    final token = _api.accessToken;
+    if (token.isEmpty) {
+      _ensureBoundToken('');
+      return;
+    }
+    _ensureBoundToken(token);
     if (_api.disabled) return;
-    if (!_api.isLogin || groupLoading.value) return;
+    if (!_api.isLogin) return;
     if (_api.networkError.isNotEmpty) return;
     if (!force && initialized) return;
-    final token = _api.accessToken;
-    if (token.isEmpty) return;
     final request = _sessionGuard.capture(token);
-    if (!quiet) {
+    if (_activePull != null && _isCurrent(_activePull!)) return;
+    _activePull = request;
+    final ownsLoading = !quiet;
+    if (ownsLoading) {
+      _loadingRequest = request;
       groupLoading.value = true;
       groupLoadError.value = "";
     }
@@ -107,6 +143,7 @@ class GroupModel {
     } on _GroupAuthFailure catch (failure) {
       if (_isCurrent(failure.request)) {
         groupLoading.value = false;
+        _loadingRequest = null;
         await _api.resetSessionIfCurrent(failure.request.token);
       }
       return;
@@ -116,7 +153,11 @@ class GroupModel {
       }
       return;
     } finally {
-      if (_isCurrent(request)) {
+      if (identical(_activePull, request)) {
+        _activePull = null;
+      }
+      if (identical(_loadingRequest, request)) {
+        _loadingRequest = null;
         groupLoading.value = false;
       }
     }
@@ -419,10 +460,13 @@ class GroupModel {
       _cacheLoadOnceFlag = true;
       final accessToken = _api.accessToken;
       if (accessToken.isEmpty) return;
+      _ensureBoundToken(accessToken);
+      final request = _sessionGuard.capture(accessToken);
       final cache = await _api.loadCache();
-      if (groupLoading.value || _api.accessToken != accessToken) return;
+      if (groupLoading.value || !_isCurrent(request)) return;
       final data = jsonDecode(cache);
       if (data == null || data['access_token'] != accessToken) return;
+      if (!_isCurrent(request)) return;
       deviceGroups.clear();
       users.clear();
       peers.clear();
@@ -449,13 +493,8 @@ class GroupModel {
 
   reset() async {
     _sessionGuard.invalidate();
-    groupLoading.value = false;
-    initialized = false;
-    groupLoadError.value = '';
-    deviceGroups.clear();
-    users.clear();
-    peers.clear();
-    selectedAccessibleItemName.value = '';
+    _boundToken = null;
+    _clearSessionState();
     await _api.clearCache();
   }
 

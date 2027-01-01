@@ -204,6 +204,12 @@ class AbModel {
     return _sessionGuard.capture(token);
   }
 
+  void onAuthSessionChanged(String token) {
+    _sessionGuard.invalidate();
+    _boundToken = token.isEmpty ? null : token;
+    _clearSessionState();
+  }
+
   SessionRequest? _boundRequest() {
     final token = _api.accessToken;
     if (token.isEmpty || _boundToken != token) return null;
