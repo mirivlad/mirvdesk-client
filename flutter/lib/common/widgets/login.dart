@@ -898,7 +898,7 @@ Future<bool?> _openLoginDialog() async {
 
   Future.delayed(Duration.zero, fetchLoginOptions);
 
-  final Future<bool?> Function() showDialog = () =>
+  Future<bool?> showDialog() =>
       gFFI.dialogManager.show<bool>((setState, close, context) {
     username.addListener(() {
       if (usernameMsg != null) {
