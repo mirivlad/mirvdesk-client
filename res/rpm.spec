@@ -1,5 +1,5 @@
 Name:       mirvdesk
-Version:    1.6.0
+Version:    1.7.9
 Release:    0
 Summary:    RPM package
 License:    GPL-3.0

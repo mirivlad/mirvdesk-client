@@ -41,6 +41,18 @@ jobs:
           body: |
             MirvDesk ${{ github.ref_name }} is a self-hosted remote desktop client based on RustDesk.
 
+            **1.7.9**: Fix periodic account sign-out and address-book access
+            after server session renewal. Only unambiguous structured auth
+            failures now clear a saved session; plain proxy 401s, transport
+            errors and server/database errors keep it. Address-book, group and
+            user session state is protected from stale responses across login,
+            logout and refresh, and OIDC login waits for the authoritative
+            local session commit before closing and refreshing models. Works
+            with MirvDesk Server 1.7.6, which renews a valid session on
+            authenticated requests while keeping the 30-day idle expiry and
+            immediate logout/revocation; explicit logout, password and 2FA
+            flows are preserved.
+
             **1.7.8**: Improve password visibility controls for account login
             and native administrator dialogs. The Show/Hide button is clearer
             and accessible by keyboard, and passwords remain masked by

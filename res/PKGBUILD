@@ -1,5 +1,5 @@
 pkgname=mirvdesk
-pkgver=1.7.8
+pkgver=1.7.9
 pkgrel=0
 epoch=
 pkgdesc="MirvDesk self-hosted remote desktop client"

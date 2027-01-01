@@ -32,6 +32,34 @@ if (versions["flutter-build.yml"] != versions["Cargo.toml"]
         or versions["res/PKGBUILD"] != base):
     fail(f"MirvDesk version metadata is inconsistent: {versions}")
 
+locked = re.search(
+    r'\[\[package\]\]\nname = "rustdesk"\nversion = "([^"]+)"',
+    read("Cargo.lock"),
+)
+if not locked or locked.group(1) != versions["Cargo.toml"]:
+    fail("Cargo.lock version metadata is inconsistent with Cargo.toml")
+
+for spec in [
+    "res/rpm.spec",
+    "res/rpm-suse.spec",
+    "res/rpm-flutter.spec",
+    "res/rpm-flutter-suse.spec",
+]:
+    match = re.search(r'^Version:\s+([^\s]+)', read(spec), re.M)
+    if not match or match.group(1) != base:
+        fail(f"RPM version metadata is inconsistent in {spec}")
+
+for recipe in [
+    "appimage/AppImageBuilder-x86_64.yml",
+    "appimage/AppImageBuilder-aarch64.yml",
+]:
+    match = re.search(r'^    version:\s+([^\s]+)$', read(recipe), re.M)
+    if not match or match.group(1) != base:
+        fail(f"AppImage version metadata is inconsistent in {recipe}")
+
+if f"**{base}**:" not in read(".github/workflows/flutter-tag.yml"):
+    fail(f"Release notes in flutter-tag.yml are missing the {base} entry")
+
 build_rs = read("build.rs")
 if 'MIRVDESK_SERVER_URL' not in build_rs or 'must not be empty' not in build_rs:
     fail("build.rs no longer enforces MIRVDESK_SERVER_URL")
