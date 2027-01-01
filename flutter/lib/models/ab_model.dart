@@ -138,7 +138,7 @@ class AbModel {
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   var _pulledOnce = false;
-  var _pulledToken;
+  String? _pulledToken;
   var listInitialized = false;
   var _maxPeerOneAb = 0;
 
@@ -238,18 +238,6 @@ class AbModel {
       {Map<String, String>? headers, String? body}) {
     return _sendRequest(request,
         (token) => _api.post(uri, token, headers: headers, body: body));
-  }
-
-  Future<SessionHttpResult> _httpPut(Uri uri, SessionRequest request,
-      {Map<String, String>? headers, String? body}) {
-    return _sendRequest(request,
-        (token) => _api.put(uri, token, headers: headers, body: body));
-  }
-
-  Future<SessionHttpResult> _httpDelete(Uri uri, SessionRequest request,
-      {Map<String, String>? headers, String? body}) {
-    return _sendRequest(request,
-        (token) => _api.delete(uri, token, headers: headers, body: body));
   }
 
   Future<void> _handleAuthFailure(SessionRequest request) async {
