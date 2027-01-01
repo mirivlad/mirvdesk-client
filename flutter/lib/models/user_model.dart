@@ -88,7 +88,7 @@ class UserModel {
     });
   }
 
-  Future<void> _enqueueAuth(Future<void> Function() action) {
+  Future<T> _enqueueAuth<T>(Future<T> Function() action) {
     final result = _authQueue.then((_) => action());
     _authQueue = result.then<void>((_) {}, onError: (_) {});
     return result;
