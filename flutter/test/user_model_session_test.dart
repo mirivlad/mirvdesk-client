@@ -98,12 +98,6 @@ class _FakeUserApi extends UserApi {
   }
 }
 
-Map<String, dynamic> _loginBody(String token, String name) => {
-      'type': 'access_token',
-      'access_token': token,
-      'user': {'name': name, 'display_name': name, 'status': 1}
-    };
-
 void main() {
   late _FakeUserApi api;
   late UserModel model;
