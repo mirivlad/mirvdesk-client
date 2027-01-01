@@ -28,6 +28,60 @@ const kOpSvgList = [
 const _requestingAccountAuth = 'Requesting account auth';
 const _waitingAccountAuth = 'Waiting account auth';
 
+typedef OidcLoginCallback = Future<bool> Function(
+    Map<String, dynamic> authBody, bool Function() isActive);
+
+Future<bool> awaitOidcLoginCallback({
+  required OidcLoginCallback cbLogin,
+  required Map<String, dynamic> authBody,
+  required bool Function() isActive,
+}) async {
+  if (!isActive()) return false;
+  final succeeded = await cbLogin(authBody, isActive);
+  if (!isActive()) return false;
+  return succeeded;
+}
+
+Future<bool> completeOidcLogin({
+  required Map<String, dynamic> authBody,
+  required UserModel userModel,
+  required bool Function() isActive,
+}) async {
+  if (!isActive()) return false;
+  final LoginResponse resp;
+  try {
+    resp = userModel.getLoginResponseFromAuthBody(authBody);
+  } catch (e) {
+    debugPrint('Failed to parse OIDC login response (${e.runtimeType})');
+    return false;
+  }
+  if (resp.type != HttpType.kAuthResTypeToken) {
+    debugPrint('Invalid OIDC login response type');
+    return false;
+  }
+  final token = resp.access_token;
+  final user = resp.user;
+  if (token == null ||
+      token.trim().isEmpty ||
+      user == null ||
+      user.name.trim().isEmpty) {
+    debugPrint('Incomplete OIDC login response');
+    return false;
+  }
+  if (!isActive()) return false;
+  try {
+    return await userModel.storeLoginSession(
+      token: token,
+      user: user,
+      userInfo: jsonEncode(user),
+      isCurrent: isActive,
+    );
+  } catch (e) {
+    debugPrint('Failed to commit OIDC login session (${e.runtimeType})');
+    return false;
+  }
+}
+
 class _OidcProviderBranding {
   final String label;
   final String iconKey;
@@ -252,7 +306,7 @@ class _OidcAuthController {
 class WidgetOP extends StatefulWidget {
   final ConfigOP config;
   final RxString curOP;
-  final Function(Map<String, dynamic>) cbLogin;
+  final OidcLoginCallback cbLogin;
   final Future<bool> Function(String) startAuth;
   final Future<bool> Function(String) cancelAuth;
   final bool Function() canStartAuth;
@@ -274,7 +328,7 @@ class WidgetOP extends StatefulWidget {
 
 class _WidgetOPState extends State<WidgetOP> {
   Timer? _updateTimer;
-  bool _isAuthStatusQueryInFlight = false;
+  int? _inFlightQueryAttempt;
   int _authAttempt = 0;
   String _stateMsg = '';
   String _failedMsg = '';
@@ -286,23 +340,32 @@ class _WidgetOPState extends State<WidgetOP> {
     _updateTimer?.cancel();
   }
 
-  _beginQueryState(int authAttempt) {
+  void _beginQueryState(int authAttempt) {
     _updateTimer?.cancel();
-    unawaited(_runAuthStatusQuery(() => _updateState(authAttempt)));
+    unawaited(_runAuthStatusQuery(
+      authAttempt,
+      () => _updateState(authAttempt),
+    ));
     _updateTimer = Timer.periodic(Duration(seconds: 1), (timer) {
-      unawaited(_runAuthStatusQuery(() => _updateState(authAttempt)));
+      unawaited(_runAuthStatusQuery(
+        authAttempt,
+        () => _updateState(authAttempt),
+      ));
     });
   }
 
-  Future<void> _runAuthStatusQuery(Future<void> Function() query) async {
-    if (_isAuthStatusQueryInFlight) {
+  Future<void> _runAuthStatusQuery(
+      int authAttempt, Future<void> Function() query) async {
+    if (_inFlightQueryAttempt == authAttempt) {
       return;
     }
-    _isAuthStatusQueryInFlight = true;
+    _inFlightQueryAttempt = authAttempt;
     try {
       await query();
     } finally {
-      _isAuthStatusQueryInFlight = false;
+      if (_inFlightQueryAttempt == authAttempt) {
+        _inFlightQueryAttempt = null;
+      }
     }
   }
 
@@ -367,7 +430,7 @@ class _WidgetOPState extends State<WidgetOP> {
     Object error,
     String operation,
   ) async {
-    debugPrint('Failed to $operation $error');
+    debugPrint('Failed to $operation (${error.runtimeType})');
     if (!_isCurrentAuthAttempt(authAttempt)) {
       return;
     }
@@ -379,7 +442,8 @@ class _WidgetOPState extends State<WidgetOP> {
         return;
       }
     } catch (cancelError, stackTrace) {
-      debugPrint('Failed to cancel account authentication $cancelError');
+      debugPrint(
+          'Failed to cancel account authentication (${cancelError.runtimeType})');
       debugPrintStack(stackTrace: stackTrace);
       return;
     }
@@ -389,18 +453,14 @@ class _WidgetOPState extends State<WidgetOP> {
     });
   }
 
-  Future<void> _updateState(int authAttempt) {
-    if (!mounted ||
-        authAttempt != _authAttempt ||
-        widget.curOP.value != widget.config.op) {
+  Future<void> _updateState(int authAttempt) async {
+    if (!_isCurrentAuthAttempt(authAttempt)) {
       _updateTimer?.cancel();
-      return Future<void>.value();
+      return;
     }
-    return bind.mainAccountAuthResult().then<void>((result) {
-      if (!mounted ||
-          authAttempt != _authAttempt ||
-          widget.curOP.value != widget.config.op ||
-          result.isEmpty) {
+    try {
+      final result = await bind.mainAccountAuthResult();
+      if (!_isCurrentAuthAttempt(authAttempt) || result.isEmpty) {
         return;
       }
       final resultMap = jsonDecode(result);
@@ -418,9 +478,36 @@ class _WidgetOPState extends State<WidgetOP> {
       final authBody = resultMap['auth_body'];
       if (authBody != null) {
         _updateTimer?.cancel();
-        _invalidateAuthAttempt();
-        widget.curOP.value = '';
-        widget.cbLogin(authBody as Map<String, dynamic>);
+        if (!_isCurrentAuthAttempt(authAttempt)) {
+          return;
+        }
+        if (authBody is! Map<String, dynamic>) {
+          await _handleAuthFailure(
+            authAttempt,
+            const FormatException('Invalid auth body'),
+            'complete account authentication',
+          );
+          return;
+        }
+        final succeeded = await awaitOidcLoginCallback(
+          cbLogin: widget.cbLogin,
+          authBody: authBody,
+          isActive: () => _isCurrentAuthAttempt(authAttempt),
+        );
+        if (!_isCurrentAuthAttempt(authAttempt)) {
+          return;
+        }
+        if (succeeded) {
+          _updateTimer?.cancel();
+          _invalidateAuthAttempt();
+          widget.curOP.value = '';
+        } else {
+          await _handleAuthFailure(
+            authAttempt,
+            const FormatException('OIDC login failed'),
+            'complete account authentication',
+          );
+        }
         return;
       }
       final stateChanged = _stateMsg != stateMsg || _failedMsg != failedMsg;
@@ -443,13 +530,13 @@ class _WidgetOPState extends State<WidgetOP> {
       if (newUrl != null && failedMsg.isEmpty && !urlLaunched) {
         unawaited(_launchAuthUrl(newUrl));
       }
-    }).catchError(
-      (e) => _handleAuthFailure(
+    } catch (e) {
+      await _handleAuthFailure(
         authAttempt,
         e,
         'query account authentication',
-      ),
-    );
+      );
+    }
   }
 
   int _resetState() {
@@ -580,7 +667,7 @@ class _WidgetOPState extends State<WidgetOP> {
 class LoginWidgetOP extends StatelessWidget {
   final List<ConfigOP> ops;
   final RxString curOP;
-  final Function(Map<String, dynamic>) cbLogin;
+  final OidcLoginCallback cbLogin;
   final Future<bool> Function(String) startAuth;
   final Future<bool> Function(String) cancelAuth;
   final bool Function() canStartAuth;
@@ -776,10 +863,14 @@ Future<bool?> _openLoginDialog() async {
         case HttpType.kAuthResTypeToken:
           if (resp.access_token != null) {
             if (storeIfAccessToken) {
-              await gFFI.userModel.storeLoginSession(
+              final stored = await gFFI.userModel.storeLoginSession(
                   token: resp.access_token!,
                   user: resp.user,
                   userInfo: jsonEncode(resp.user ?? {}));
+              if (!stored) {
+                passwordMsg = "Failed, bad response from server";
+                return;
+              }
             }
             if (close != null) {
               close(true);
@@ -910,28 +1001,17 @@ Future<bool?> _openLoginDialog() async {
                   startAuth: oidcAuth.start,
                   cancelAuth: oidcAuth.cancelCurrent,
                   canStartAuth: oidcAuth.canStart,
-                  cbLogin: (Map<String, dynamic> authBody) async {
-                    LoginResponse? resp;
-                    try {
-                      resp =
-                          gFFI.userModel.getLoginResponseFromAuthBody(authBody);
-                    } catch (e) {
-                      debugPrint(
-                          'Failed to parse oidc login body: "$authBody"');
+                  cbLogin: (authBody, isActive) async {
+                    final committed = await completeOidcLogin(
+                      authBody: authBody,
+                      userModel: gFFI.userModel,
+                      isActive: isActive,
+                    );
+                    if (!committed || !isActive()) {
+                      return false;
                     }
                     close(true);
-
-                    if (resp != null) {
-                      if (resp.access_token != null) {
-                        await gFFI.userModel.storeLoginSession(
-                            token: resp.access_token!,
-                            user: resp.user,
-                            userInfo: resp.user != null
-                                ? jsonEncode(resp.user!)
-                                : null);
-                      }
-                      await handleLoginResponse(resp, false, null);
-                    }
+                    return true;
                   },
                 ),
               ],
@@ -1033,13 +1113,17 @@ Future<bool?> verificationCodeDialog(
         switch (resp.type) {
           case HttpType.kAuthResTypeToken:
             if (resp.access_token != null) {
-              await gFFI.userModel.storeLoginSession(
+              final stored = await gFFI.userModel.storeLoginSession(
                   token: resp.access_token!,
                   user: resp.user,
                   userInfo: resp.user != null
                       ? jsonEncode(resp.user!)
                       : null);
-              close(true);
+              if (stored) {
+                close(true);
+              } else {
+                errorText = "Failed, bad response from server";
+              }
               return;
             }
             break;

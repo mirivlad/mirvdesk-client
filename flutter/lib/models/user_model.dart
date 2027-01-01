@@ -109,7 +109,7 @@ class UserModel {
         return UserPayload.fromJson(decoded);
       }
     } catch (e) {
-      debugPrint('Failed to parse user info: $e');
+      debugPrint('Failed to parse user info (${e.runtimeType})');
     }
     return null;
   }
@@ -304,33 +304,90 @@ class UserModel {
     );
   }
 
-  Future<void> storeLoginSession(
-      {required String token, String? userInfo, UserPayload? user}) {
+  Future<bool> storeLoginSession({
+    required String token,
+    String? userInfo,
+    UserPayload? user,
+    bool Function()? isCurrent,
+  }) {
+    if (token.trim().isEmpty) {
+      return Future<bool>.error(const FormatException('Missing access token'));
+    }
     final parsedUser = user ?? _parseUserInfoPayload(userInfo);
-    final encodedInfo =
-        userInfo ?? (parsedUser != null ? jsonEncode(parsedUser) : null);
+    if (parsedUser == null || parsedUser.name.trim().isEmpty) {
+      return Future<bool>.error(const FormatException('Incomplete login user'));
+    }
+    final encodedInfo = jsonEncode(parsedUser);
     return _enqueueAuth(() async {
+      bool active() => isCurrent == null || isCurrent();
+      if (!active()) return false;
       final generation = ++_authGeneration;
-      _api.rebindOtherModels('');
-      bool valid() => generation == _authGeneration;
-      if (!valid()) return;
-      if (encodedInfo != null) {
-        await _api.setLocalOption('user_info', encodedInfo);
-        if (!valid()) return;
-        if (isWeb && parsedUser != null) {
-          await _api.setLocalOption('verifier', parsedUser.verifier ?? '');
-          if (!valid()) return;
+      final previousToken = _api.getLocalOption('access_token');
+      final previousUserInfo = _api.getLocalOption('user_info');
+      final previousVerifier = _api.getLocalOption('verifier');
+      bool valid() => generation == _authGeneration && active();
+
+      Future<void> clearPartial() async {
+        try {
+          await _api.setLocalOption('access_token', '');
+        } catch (_) {}
+        try {
+          await _api.setLocalOption('user_info', '');
+        } catch (_) {}
+        if (isWeb) {
+          try {
+            await _api.setLocalOption('verifier', '');
+          } catch (_) {}
+        }
+        _clearIdentity();
+        _api.rebindOtherModels('');
+      }
+
+      Future<void> rollback() async {
+        try {
+          await _api.setLocalOption('access_token', previousToken);
+          await _api.setLocalOption('user_info', previousUserInfo);
+          if (isWeb) {
+            await _api.setLocalOption('verifier', previousVerifier);
+          }
+        } catch (_) {
+          await clearPartial();
         }
       }
-      if (!valid()) return;
-      await _api.setLocalOption('access_token', token);
-      if (!valid() || _api.getLocalOption('access_token') != token) return;
-      if (parsedUser != null) {
+
+      try {
+        if (!valid()) return false;
+        // Clear the old token first so a crash/failure never leaves a new
+        // profile paired with the previous account token.
+        await _api.setLocalOption('access_token', '');
+        if (!valid()) {
+          await rollback();
+          return false;
+        }
+        await _api.setLocalOption('user_info', encodedInfo);
+        if (!valid()) {
+          await rollback();
+          return false;
+        }
+        if (isWeb) {
+          await _api.setLocalOption('verifier', parsedUser.verifier ?? '');
+          if (!valid()) {
+            await rollback();
+            return false;
+          }
+        }
+        await _api.setLocalOption('access_token', token);
+        if (!valid() || _api.getLocalOption('access_token') != token) {
+          await rollback();
+          return false;
+        }
         _applyIdentity(parsedUser);
-      } else {
-        _clearIdentity();
+        _api.rebindOtherModels(token);
+        return true;
+      } catch (_) {
+        await rollback();
+        rethrow;
       }
-      _api.rebindOtherModels(token);
     });
   }
 
@@ -406,7 +463,7 @@ class UserModel {
     try {
       loginResponse = LoginResponse.fromJson(body);
     } catch (e) {
-      debugPrint("login: jsonDecode LoginResponse failed: ${e.toString()}");
+      debugPrint('login: invalid LoginResponse (${e.runtimeType})');
       rethrow;
     }
 

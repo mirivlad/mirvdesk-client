@@ -178,7 +178,8 @@ jobs:
             test/session_auth_test.dart \
             test/group_model_session_test.dart \
             test/ab_model_session_test.dart \
-            test/user_model_session_test.dart
+            test/user_model_session_test.dart \
+            test/oidc_login_commit_test.dart
 
       - name: Flutter regression tests
         working-directory: flutter
@@ -187,8 +188,141 @@ jobs:
             test/session_auth_test.dart \
             test/group_model_session_test.dart \
             test/ab_model_session_test.dart \
-            test/user_model_session_test.dart
+            test/user_model_session_test.dart \
+            test/oidc_login_commit_test.dart
 
       - name: Flutter app bundle build check
         working-directory: flutter
         run: flutter build bundle --debug --target=lib/main.dart
+
+  rust-native-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MIRVDESK_SERVER_URL: ${{ vars.MIRVDESK_SERVER_URL }}
+      FLUTTER_VERSION: "3.24.5"
+      FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+      VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+      VCPKG_ROOT: /opt/artifacts/vcpkg
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Maximize build space
+        run: |
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            cmake \
+            curl \
+            gcc \
+            git \
+            g++ \
+            libayatana-appindicator3-dev \
+            libasound2-dev \
+            libclang-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgtk-3-dev \
+            liblzma-dev \
+            libpulse-dev \
+            libssl-dev \
+            libva-dev \
+            libvdpau-dev \
+            libvpx-dev \
+            libxcb-randr0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxdo-dev \
+            libxfixes-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            pkg-config \
+            python3 \
+            unzip \
+            wget \
+            xz-utils
+
+      - name: Set swap space
+        uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0
+        with:
+          swap-size-gb: 12
+
+      - name: Install Flutter for Dart codegen formatting
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+          cache: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99ee32 # v2
+        with:
+          prefix-key: rust-native
+
+      - name: Install flutter_rust_bridge_codegen
+        run: |
+          url="https://github.com/fzyzcjy/flutter_rust_bridge/releases/download/v${FLUTTER_RUST_BRIDGE_VERSION}/flutter_rust_bridge_codegen-x86_64-unknown-linux-gnu-v${FLUTTER_RUST_BRIDGE_VERSION}.tgz"
+          curl -sSfL "$url" -o /tmp/frb.tgz
+          curl -sSfL "${url}.sha256" -o /tmp/frb.tgz.sha256
+          expected="$(tr -d '[:space:]' < /tmp/frb.tgz.sha256)"
+          actual="$(sha256sum /tmp/frb.tgz | awk '{print $1}')"
+          test "$expected" = "$actual"
+          tar -xzf /tmp/frb.tgz -C /tmp flutter_rust_bridge_codegen
+          sudo install -m 0755 /tmp/flutter_rust_bridge_codegen /usr/local/bin/flutter_rust_bridge_codegen
+
+      - name: Generate Rust bridge source
+        run: |
+          flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output /tmp/generated_bridge.dart \
+            --no-build-runner
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        run: |
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --triplet x64-linux \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r f; do
+              echo "$f:"
+              cat "$f"
+            done
+            exit 1
+          fi
+
+      - name: Cargo check native library
+        run: |
+          cargo check --locked --lib \
+            --features hwcodec,flutter,unix-file-copy-paste

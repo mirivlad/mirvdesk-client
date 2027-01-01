@@ -178,7 +178,7 @@ void main() {
     final login = model.storeLoginSession(
         token: 'token-b', userInfo: jsonEncode({'name': 'bob'}));
     await api.userInfoWriteStarted!.future;
-    expect(api.storage['access_token'], 'token-a');
+    expect(api.storage['access_token'], isEmpty);
 
     refreshResponse.complete(
         http.Response(jsonEncode({'name': 'alice', 'status': 1}), 200));
@@ -200,7 +200,7 @@ void main() {
     expect(api.storage['access_token'], 'token-b');
     expect(api.storage['user_info'], contains('bob'));
     expect(model.userName.value, 'bob');
-    expect(api.reboundTokens, ['', 'token-b']);
+    expect(api.reboundTokens, ['token-b']);
     expect(api.resetOtherCalls, 0);
   });
 
@@ -218,7 +218,7 @@ void main() {
     expect(api.storage['user_info'], contains('bob'));
     expect(model.userName.value, 'bob');
     expect(api.resetOtherCalls, 1);
-    expect(api.reboundTokens, ['', '', 'token-b']);
+    expect(api.reboundTokens, ['', 'token-b']);
   });
 
   test('old reset queued after new login does not clear B', () async {
@@ -231,7 +231,7 @@ void main() {
     expect(api.storage['user_info'], contains('bob'));
     expect(model.userName.value, 'bob');
     expect(api.resetOtherCalls, 0);
-    expect(api.reboundTokens, ['', 'token-b']);
+    expect(api.reboundTokens, ['token-b']);
   });
 
   test('stale resetIfTokenCurrent ignores a newer token', () async {
