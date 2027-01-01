@@ -13,6 +13,7 @@ import 'package:bot_toast/bot_toast.dart';
 
 import '../utils/http_service.dart' as http;
 import '../common.dart';
+import 'session_auth.dart';
 
 final syncAbOption = 'sync-ab-with-recent-sessions';
 bool shouldSyncAb() {
@@ -39,6 +40,74 @@ enum ForcePullAb {
   current,
 }
 
+class AbApi {
+  const AbApi();
+
+  bool get disabled => bind.isDisableAb();
+  bool get isLogin => gFFI.userModel.isLogin;
+  String get networkError => gFFI.userModel.networkError.value;
+  String get userName => gFFI.userModel.userName.value;
+  String get accessToken => bind.mainGetLocalOption(key: 'access_token');
+  String getLocalOption(String key) => bind.mainGetLocalOption(key: key);
+  String getLocalFlutterOption(String key) =>
+      bind.getLocalFlutterOption(k: key);
+  Future<String> getApiServer() => bind.mainGetApiServer();
+
+  Future<http.Response> get(Uri uri, String token,
+      {Map<String, String>? headers}) {
+    return http.get(uri,
+        headers: {...?headers, 'Authorization': 'Bearer $token'});
+  }
+
+  Future<http.Response> post(Uri uri, String token,
+      {Map<String, String>? headers, String? body}) {
+    return http.post(uri,
+        headers: {...?headers, 'Authorization': 'Bearer $token'}, body: body);
+  }
+
+  Future<http.Response> put(Uri uri, String token,
+      {Map<String, String>? headers, String? body}) {
+    return http.put(uri,
+        headers: {...?headers, 'Authorization': 'Bearer $token'}, body: body);
+  }
+
+  Future<http.Response> delete(Uri uri, String token,
+      {Map<String, String>? headers, String? body}) {
+    return http.delete(uri,
+        headers: {...?headers, 'Authorization': 'Bearer $token'}, body: body);
+  }
+
+  Future<void> resetSessionIfCurrent(String token) {
+    return gFFI.userModel.resetIfTokenCurrent(token, resetOther: true);
+  }
+
+  Future<String> loadAb() => bind.mainLoadAb();
+
+  void saveAb(String json) {
+    bind.mainSaveAb(json: json);
+  }
+
+  Future<void> clearAb() async {
+    await bind.mainClearAb();
+  }
+
+  void refreshTab() {
+    platformFFI.tryHandle({'name': LoadEvent.addressBook});
+  }
+
+  String translateText(String key) => translate(key);
+}
+
+class _AbAuthFailure implements Exception {
+  final SessionRequest request;
+
+  const _AbAuthFailure(this.request);
+}
+
+class _StaleAbPull implements Exception {
+  const _StaleAbPull();
+}
+
 class AbModel {
   final addressbooks = Map<String, BaseAb>.fromEntries([]).obs;
   final RxString _currentName = ''.obs;
@@ -62,22 +131,31 @@ class AbModel {
   // Only handles peers add/remove
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
-  final sortTags = shouldSortTags().obs;
-  final filterByIntersection = filterAbTagByIntersection().obs;
+  late final RxBool sortTags;
+  late final RxBool filterByIntersection;
 
   var _syncAllFromRecent = true;
   var _syncFromRecentLock = false;
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   var _pulledOnce = false;
+  String? _pulledToken;
   var listInitialized = false;
   var _maxPeerOneAb = 0;
+
+  final AbApi _api;
+  final SessionRequestGuard _sessionGuard = SessionRequestGuard();
+  SessionRequest? _activePull;
+  String? _boundToken;
 
   late final Peers peersModel;
 
   WeakReference<FFI> parent;
 
-  AbModel(this.parent) {
+  AbModel(this.parent, {AbApi api = const AbApi()}) : _api = api {
+    sortTags = (_api.getLocalOption(sortAbTagsOption) == 'Y').obs;
+    filterByIntersection =
+        (_api.getLocalOption(filterAbTagOption) == 'Y').obs;
     addressbooks.clear();
     peersModel = Peers(
         name: PeersModelName.addressBook,
@@ -86,7 +164,7 @@ class AbModel {
     if (desktopType == DesktopType.main) {
       Timer.periodic(Duration(milliseconds: 500), (timer) async {
         if (_timerCounter++ % 6 == 0) {
-          if (!gFFI.userModel.isLogin) return;
+          if (!_api.isLogin) return;
           if (!listInitialized) return;
           if (!current.initialized || !current.canWrite()) return;
           _syncFromRecent();
@@ -95,14 +173,96 @@ class AbModel {
     }
   }
 
-  reset() async {
-    print("reset ab model");
+  bool _isCurrent(SessionRequest request) =>
+      _sessionGuard.isCurrent(request, _api.accessToken);
+
+  void _ensureCurrent(SessionRequest request) {
+    if (!_isCurrent(request)) throw const _StaleAbPull();
+  }
+
+  void _clearSessionState() {
     addressbooks.clear();
     _currentName.value = '';
     _listPullError.value = '';
     _pulledOnce = false;
-    await bind.mainClearAb();
+    _pulledToken = null;
     listInitialized = false;
+    _personalAbGuid = null;
+    _maxPeerOneAb = 0;
+    legacyMode.value = false;
+    _activePull = null;
+  }
+
+  SessionRequest? _captureRequest() {
+    final token = _api.accessToken;
+    if (token.isEmpty) return null;
+    if (_boundToken != token) {
+      _sessionGuard.invalidate();
+      _boundToken = token;
+      _clearSessionState();
+    }
+    return _sessionGuard.capture(token);
+  }
+
+  void onAuthSessionChanged(String token) {
+    _sessionGuard.invalidate();
+    _boundToken = token.isEmpty ? null : token;
+    _clearSessionState();
+  }
+
+  SessionRequest? _boundRequest() {
+    final token = _api.accessToken;
+    if (token.isEmpty || _boundToken != token) return null;
+    return _sessionGuard.capture(token);
+  }
+
+  Future<SessionHttpResult> _sendRequest(
+      SessionRequest request, Future<http.Response> Function(String token) send) async {
+    _ensureCurrent(request);
+    final http.Response response;
+    try {
+      response = await send(request.token);
+    } catch (_) {
+      _ensureCurrent(request);
+      rethrow;
+    }
+    _ensureCurrent(request);
+    final result = SessionHttpResult(
+      request: request,
+      statusCode: response.statusCode,
+      body: decode_http_response(response),
+    );
+    if (result.action == SessionResponseAction.invalidSession) {
+      throw _AbAuthFailure(request);
+    }
+    return result;
+  }
+
+  Future<SessionHttpResult> _httpGet(Uri uri, SessionRequest request,
+      {Map<String, String>? headers}) {
+    return _sendRequest(
+        request, (token) => _api.get(uri, token, headers: headers));
+  }
+
+  Future<SessionHttpResult> _httpPost(Uri uri, SessionRequest request,
+      {Map<String, String>? headers, String? body}) {
+    return _sendRequest(request,
+        (token) => _api.post(uri, token, headers: headers, body: body));
+  }
+
+  Future<void> _handleAuthFailure(SessionRequest request) async {
+    if (_isCurrent(request)) {
+      await _api.resetSessionIfCurrent(request.token);
+    }
+  }
+
+  reset() async {
+    print("reset ab model");
+    _sessionGuard.invalidate();
+    _boundToken = null;
+    _activePull = null;
+    _clearSessionState();
+    await _api.clearAb();
   }
 
   void clearPullErrors() {
@@ -116,52 +276,72 @@ class AbModel {
   /// If `force` is `ForcePullAb.listAndCurrent`, the function will pull the list of address books, current address book, and try initialize personal address book.
   /// If `force` is `ForcePullAb.current`, the function will only pull the current address book.
   /// If `quiet` is true, the function will not display any notifications or errors.
-  var _pulling = false;
   Future<void> pullAb(
       {required ForcePullAb? force, required bool quiet}) async {
-    if (bind.isDisableAb()) return;
-    if (!gFFI.userModel.isLogin) return;
-    if (gFFI.userModel.networkError.isNotEmpty) return;
-    if (_pulling) return;
-    if (force == null && _pulledOnce) {
+    if (_api.disabled) return;
+    if (!_api.isLogin) return;
+    if (_api.networkError.isNotEmpty) return;
+    final request = _captureRequest();
+    if (request == null) return;
+    if (_activePull != null && _isCurrent(_activePull!)) return;
+    if (force == null && _pulledOnce && _pulledToken == request.token) {
       return;
     }
-    _pulling = true;
+    _activePull = request;
     if (!quiet) {
       _listPullError.value = '';
       current.pullError.value = '';
     }
     try {
-      await _pullAb(force: force, quiet: quiet);
+      await _pullAb(force: force, quiet: quiet, request: request);
+      _ensureCurrent(request);
       _refreshTab();
-    } catch (_) {}
-    _pulling = false;
+    } on _StaleAbPull {
+      return;
+    } on _AbAuthFailure catch (failure) {
+      await _handleAuthFailure(failure.request);
+      return;
+    } catch (e) {
+      if (_isCurrent(request)) debugPrint('pullAb error: $e');
+      return;
+    } finally {
+      if (identical(_activePull, request)) _activePull = null;
+    }
+    if (!_isCurrent(request)) return;
     _pulledOnce = true;
+    _pulledToken = request.token;
   }
 
   Future<void> _pullAb(
-      {required ForcePullAb? force, required bool quiet}) async {
+      {required ForcePullAb? force,
+      required bool quiet,
+      required SessionRequest request}) async {
+    _ensureCurrent(request);
     if (force == null && listInitialized && current.initialized) return;
     debugPrint("pullAb, force: $force, quiet: $quiet");
     if (!listInitialized || force == ForcePullAb.listAndCurrent) {
       try {
         // Read personal guid every time to avoid upgrading the server without closing the main window
+        _ensureCurrent(request);
         _personalAbGuid = null;
         // `true`: continue init. `false`: stop, error already recorded.
-        if (!await _getPersonalAbGuid(quiet: quiet)) {
+        if (!await _getPersonalAbGuid(quiet: quiet, request: request)) {
           return;
         }
+        _ensureCurrent(request);
         legacyMode.value = _personalAbGuid == null;
         if (!legacyMode.value && _maxPeerOneAb == 0) {
-          await _getAbSettings(quiet: quiet);
+          await _getAbSettings(quiet: quiet, request: request);
+          _ensureCurrent(request);
         }
         if (_personalAbGuid != null) {
           debugPrint("pull ab list");
           List<AbProfile> abProfiles = List.empty(growable: true);
           abProfiles.add(AbProfile(_personalAbGuid!, _personalAddressBookName,
-              gFFI.userModel.userName.value, null, ShareRule.read.value, null));
+              _api.userName, null, ShareRule.read.value, null));
           // get all address book name
-          await _getSharedAbProfiles(abProfiles, quiet: quiet);
+          await _getSharedAbProfiles(abProfiles, quiet: quiet, request: request);
+          _ensureCurrent(request);
           addressbooks.removeWhere((key, value) =>
               abProfiles.firstWhereOrNull((e) => e.name == key) == null);
           for (int i = 0; i < abProfiles.length; i++) {
@@ -169,7 +349,7 @@ class AbModel {
             if (addressbooks.containsKey(p.name)) {
               addressbooks[p.name]?.setSharedProfile(p);
             } else {
-              addressbooks[p.name] = Ab(p, p.guid == _personalAbGuid);
+              addressbooks[p.name] = Ab(p, p.guid == _personalAbGuid, this);
             }
           }
         } else {
@@ -177,7 +357,7 @@ class AbModel {
           addressbooks
               .removeWhere((key, value) => key != _legacyAddressBookName);
           if (!addressbooks.containsKey(_legacyAddressBookName)) {
-            addressbooks[_legacyAddressBookName] = LegacyAb();
+            addressbooks[_legacyAddressBookName] = LegacyAb(this);
           }
         }
         // set current address book name
@@ -186,116 +366,150 @@ class AbModel {
           trySetCurrentToLast();
         }
         if (!addressbooks.containsKey(_currentName.value)) {
-          setCurrentName(legacyMode.value
-              ? _legacyAddressBookName
-              : _personalAddressBookName);
+          await setCurrentName(
+              legacyMode.value
+                  ? _legacyAddressBookName
+                  : _personalAddressBookName,
+              request: request);
+          _ensureCurrent(request);
         }
         // pull current address book
-        await current.pullAb(quiet: quiet);
+        await current.pullAb(quiet: quiet, request: request);
+        _ensureCurrent(request);
         // try initialize personal address book
         if (!current.isPersonal()) {
           final personalAb = addressbooks[_personalAddressBookName];
           if (personalAb != null && !personalAb.initialized) {
-            await personalAb.pullAb(quiet: quiet);
+            await personalAb.pullAb(quiet: quiet, request: request);
+            _ensureCurrent(request);
           }
         }
+      } on _StaleAbPull {
+        rethrow;
+      } on _AbAuthFailure {
+        rethrow;
       } catch (e) {
-        debugPrint("pull ab list error: $e");
-        _setListPullError(e, quiet: quiet);
+        if (_isCurrent(request)) {
+          debugPrint("pull ab list error: $e");
+          _setListPullError(e, quiet: quiet);
+        } else {
+          throw const _StaleAbPull();
+        }
+        return;
       }
     } else if (listInitialized &&
         (!current.initialized || force == ForcePullAb.current)) {
       try {
-        await current.pullAb(quiet: quiet);
+        await current.pullAb(quiet: quiet, request: request);
+        _ensureCurrent(request);
+      } on _StaleAbPull {
+        rethrow;
+      } on _AbAuthFailure {
+        rethrow;
       } catch (e) {
-        debugPrint("pull current Ab error: $e");
+        if (_isCurrent(request)) {
+          debugPrint("pull current Ab error: $e");
+        } else {
+          throw const _StaleAbPull();
+        }
+        return;
       }
     }
+    _ensureCurrent(request);
     _callbackPeerUpdate();
     if (listInitialized && current.initialized) {
-      _saveCache();
+      _saveCache(request);
     }
   }
 
-  void _setListPullError(Object err, {required bool quiet, int? statusCode}) {
+  void _setListPullError(Object err, {required bool quiet}) {
     if (!quiet) {
       _listPullError.value =
-          '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
-    }
-    if (statusCode == 401) {
-      gFFI.userModel.reset(resetOther: true);
+          '${_api.translateText('pull_ab_failed_tip')}: ${_api.translateText(err.toString())}';
     }
   }
 
-  Future<bool> _getAbSettings({required bool quiet}) async {
-    int? statusCode;
+  Future<bool> _getAbSettings(
+      {required bool quiet, required SessionRequest request}) async {
     try {
-      final api = "${await bind.mainGetApiServer()}/api/ab/settings";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      final api = "${await _api.getApiServer()}/api/ab/settings";
+      _ensureCurrent(request);
+      final headers = <String, String>{'Content-Type': 'application/json'};
       _setEmptyBody(headers);
-      final resp = await http.post(Uri.parse(api), headers: headers);
-      statusCode = resp.statusCode;
-      if (statusCode == 404) {
+      final result =
+          await _httpPost(Uri.parse(api), request, headers: headers);
+      if (result.statusCode == 404) {
         debugPrint("HTTP 404, api server doesn't support shared address book");
         return false;
       }
       Map<String, dynamic> json =
-          _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+          _jsonDecodeRespMap(result.body, result.statusCode);
       if (json.containsKey('error')) {
         throw json['error'];
       }
-      if (statusCode != 200) {
-        throw 'HTTP $statusCode';
+      if (result.statusCode != 200) {
+        throw 'HTTP ${result.statusCode}';
       }
+      _ensureCurrent(request);
       _maxPeerOneAb = json['max_peer_one_ab'] ?? 0;
       return true;
+    } on _AbAuthFailure {
+      rethrow;
+    } on _StaleAbPull {
+      rethrow;
     } catch (err) {
+      if (!_isCurrent(request)) throw const _StaleAbPull();
       debugPrint('get ab settings err: ${err.toString()}');
-      _setListPullError(err, quiet: quiet, statusCode: statusCode);
+      _setListPullError(err, quiet: quiet);
     }
     return false;
   }
 
   /// Loads `/api/ab/personal`.
   /// Returns `true` to continue init, `false` to stop after a real error.
-  Future<bool> _getPersonalAbGuid({required bool quiet}) async {
-    int? statusCode;
+  Future<bool> _getPersonalAbGuid(
+      {required bool quiet, required SessionRequest request}) async {
     try {
-      final api = "${await bind.mainGetApiServer()}/api/ab/personal";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      final api = "${await _api.getApiServer()}/api/ab/personal";
+      _ensureCurrent(request);
+      final headers = <String, String>{'Content-Type': 'application/json'};
       _setEmptyBody(headers);
-      final resp = await http.post(Uri.parse(api), headers: headers);
-      statusCode = resp.statusCode;
-      if (statusCode == 404) {
+      final result =
+          await _httpPost(Uri.parse(api), request, headers: headers);
+      if (result.statusCode == 404) {
         debugPrint("HTTP 404, current api server is legacy mode");
         // Old server: keep `_personalAbGuid` null and continue in legacy mode.
         return true;
       }
       Map<String, dynamic> json =
-          _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+          _jsonDecodeRespMap(result.body, result.statusCode);
       if (json.containsKey('error')) {
         throw json['error'];
       }
-      if (statusCode != 200) {
-        throw 'HTTP $statusCode';
+      if (result.statusCode != 200) {
+        throw 'HTTP ${result.statusCode}';
       }
+      _ensureCurrent(request);
       _personalAbGuid = json['guid'];
       // New server: guid is available, continue in non-legacy mode.
       return true;
+    } on _AbAuthFailure {
+      rethrow;
+    } on _StaleAbPull {
+      rethrow;
     } catch (err) {
+      if (!_isCurrent(request)) throw const _StaleAbPull();
       debugPrint('get personal ab err: ${err.toString()}');
-      _setListPullError(err, quiet: quiet, statusCode: statusCode);
+      _setListPullError(err, quiet: quiet);
     }
     // Real error: stop the current pull.
     return false;
   }
 
   Future<bool> _getSharedAbProfiles(List<AbProfile> profiles,
-      {required bool quiet}) async {
-    final api = "${await bind.mainGetApiServer()}/api/ab/shared/profiles";
-    int? statusCode;
+      {required bool quiet, required SessionRequest request}) async {
+    final api = "${await _api.getApiServer()}/api/ab/shared/profiles";
+    _ensureCurrent(request);
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
@@ -312,23 +526,21 @@ class AbModel {
               'current': current.toString(),
               'pageSize': pageSize.toString(),
             });
-        var headers = getHttpHeaders();
-        headers['Content-Type'] = "application/json";
+        final headers = <String, String>{'Content-Type': 'application/json'};
         _setEmptyBody(headers);
-        final resp = await http.post(uri, headers: headers);
-        statusCode = resp.statusCode;
-        if (statusCode == 404) {
+        final result = await _httpPost(uri, request, headers: headers);
+        if (result.statusCode == 404) {
           debugPrint(
               "HTTP 404, api server doesn't support shared address book");
           return false;
         }
         Map<String, dynamic> json =
-            _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeRespMap(result.body, result.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }
-        if (statusCode != 200) {
-          throw 'HTTP $statusCode';
+        if (result.statusCode != 200) {
+          throw 'HTTP ${result.statusCode}';
         }
         if (json.containsKey('total')) {
           if (total == 0) total = json['total'];
@@ -348,10 +560,16 @@ class AbModel {
           }
         }
       } while (current * pageSize < total);
+      _ensureCurrent(request);
       return true;
+    } on _AbAuthFailure {
+      rethrow;
+    } on _StaleAbPull {
+      rethrow;
     } catch (err) {
+      if (!_isCurrent(request)) throw const _StaleAbPull();
       debugPrint('_getSharedAbProfiles err: ${err.toString()}');
-      _setListPullError(err, quiet: quiet, statusCode: statusCode);
+      _setListPullError(err, quiet: quiet);
     }
     return false;
   }
@@ -601,14 +819,16 @@ class AbModel {
 // #endregion
 
 // #region cache
-  _saveCache() {
+  void _saveCache([SessionRequest? request]) {
+    final req = request ?? _boundRequest();
+    if (req == null || !_isCurrent(req)) return;
     try {
       var ab_entries = _serializeCache();
       Map<String, dynamic> m = <String, dynamic>{
-        "access_token": bind.mainGetLocalOption(key: 'access_token'),
+        "access_token": req.token,
         "ab_entries": ab_entries,
       };
-      bind.mainSaveAb(json: jsonEncode(m));
+      _api.saveAb(jsonEncode(m));
     } catch (e) {
       debugPrint('ab save:$e');
     }
@@ -632,7 +852,7 @@ class AbModel {
   }
 
   trySetCurrentToLast() {
-    final name = bind.getLocalFlutterOption(k: kOptionCurrentAbName);
+    final name = _api.getLocalFlutterOption(kOptionCurrentAbName);
     if (addressbooks.containsKey(name)) {
       _currentName.value = name;
     }
@@ -642,13 +862,17 @@ class AbModel {
     try {
       if (_cacheLoadOnceFlag || currentAbLoading.value) return;
       _cacheLoadOnceFlag = true;
-      final access_token = bind.mainGetLocalOption(key: 'access_token');
-      if (access_token.isEmpty) return;
-      final cache = await bind.mainLoadAb();
-      if (currentAbLoading.value) return;
+      final request = _captureRequest();
+      if (request == null) return;
+      final cache = await _api.loadAb();
+      if (!_isCurrent(request) || currentAbLoading.value) return;
       final data = jsonDecode(cache);
-      if (data == null || data['access_token'] != access_token) return;
+      if (data == null || data['access_token'] != request.token) return;
+      _clearSessionState();
+      await _api.clearAb();
+      if (!_isCurrent(request) || currentAbLoading.value) return;
       _deserializeCache(data);
+      if (!_isCurrent(request)) return;
       legacyMode.value = addressbooks.containsKey(_legacyAddressBookName);
       trySetCurrentToLast();
     } catch (e) {
@@ -658,7 +882,6 @@ class AbModel {
 
   _deserializeCache(dynamic data) {
     if (data == null) return;
-    reset();
     final abEntries = data['ab_entries'];
     if (abEntries is List) {
       for (var i = 0; i < abEntries.length; i++) {
@@ -668,13 +891,13 @@ class AbModel {
           var name = abEntry['name'];
           final BaseAb ab;
           if (name == _legacyAddressBookName) {
-            ab = LegacyAb();
+            ab = LegacyAb(this);
           } else {
             if (name == null || guid == null) {
               continue;
             }
             ab = Ab(AbProfile(guid, name, '', '', ShareRule.read.value, null),
-                name == _personalAddressBookName);
+                name == _personalAddressBookName, this);
           }
           addressbooks[name] = ab;
           if (abEntry['tags'] is List) {
@@ -750,7 +973,7 @@ class AbModel {
     return _personalAddressBookName;
   }
 
-  Future<void> setCurrentName(String name) async {
+  Future<void> setCurrentName(String name, {SessionRequest? request}) async {
     final oldName = _currentName.value;
     if (addressbooks.containsKey(name)) {
       _currentName.value = name;
@@ -763,13 +986,15 @@ class AbModel {
         _currentName.value = '';
       }
     }
-    if (!current.initialized) {
-      await current.pullAb(quiet: false);
+    final req = request ?? _captureRequest();
+    if (!current.initialized && req != null) {
+      await current.pullAb(quiet: false, request: req);
+      _ensureCurrent(req);
     }
     _refreshTab();
     if (oldName != _currentName.value) {
       _syncAllFromRecent = true;
-      _saveCache();
+      _saveCache(req);
     }
   }
 
@@ -783,7 +1008,7 @@ class AbModel {
   }
 
   void _refreshTab() {
-    platformFFI.tryHandle({'name': LoadEvent.addressBook});
+    _api.refreshTab();
   }
 
   // should not call this function in a loop call stack
@@ -866,6 +1091,7 @@ class AbModel {
 }
 
 abstract class BaseAb {
+  final AbModel? _owner;
   final peers = List<Peer>.empty(growable: true).obs;
   final RxList<String> tags = <String>[].obs;
   final RxMap<String, int> tagColors = Map<String, int>.fromEntries([]).obs;
@@ -878,6 +1104,9 @@ abstract class BaseAb {
   var abPulling =
       false; // Tracks whether a pull operation is currently in progress to prevent concurrent pulls. Unlike abLoading, this is not tied to UI updates.
   bool initialized = false;
+  SessionRequest? _activeRequest;
+
+  BaseAb([this._owner]);
 
   String name();
 
@@ -890,8 +1119,15 @@ abstract class BaseAb {
     return name() == _legacyAddressBookName;
   }
 
-  Future<void> pullAb({quiet = false}) async {
-    if (abPulling) return;
+  Future<void> pullAb({quiet = false, SessionRequest? request}) async {
+    final owner = _owner;
+    if (owner == null) return;
+    final req = request ?? owner._captureRequest();
+    if (req == null) return;
+    if (abPulling && _activeRequest != null && owner._isCurrent(_activeRequest!)) {
+      return;
+    }
+    _activeRequest = req;
     abPulling = true;
     if (!quiet) {
       abLoading.value = true;
@@ -900,16 +1136,30 @@ abstract class BaseAb {
     initialized = false;
     debugPrint("pull ab \"${name()}\"");
     try {
-      initialized = await pullAbImpl(quiet: quiet);
+      final loaded = await pullAbImpl(quiet: quiet, request: req);
+      if (!owner._isCurrent(req)) return;
+      initialized = loaded;
+    } on _StaleAbPull {
+      return;
+    } on _AbAuthFailure catch (failure) {
+      await owner._handleAuthFailure(failure.request);
+      return;
     } catch (e) {
-      debugPrint("Error occurred while pulling address book: $e");
+      if (owner._isCurrent(req)) {
+        debugPrint("Error occurred while pulling address book: $e");
+      }
+      return;
     } finally {
-      abLoading.value = false;
-      abPulling = false;
+      if (identical(_activeRequest, req)) {
+        abPulling = false;
+        if (owner._isCurrent(req)) {
+          abLoading.value = false;
+        }
+      }
     }
   }
 
-  Future<bool> pullAbImpl({quiet = false});
+  Future<bool> pullAbImpl({quiet = false, required SessionRequest request});
 
   Future<String?> addPeers(List<Map<String, dynamic>> ps);
   removeHash(Map<String, dynamic> p) {
@@ -974,7 +1224,7 @@ class LegacyAb extends BaseAb {
   // licensedDevices is obtained from personal ab, shared ab restrict it in server
   var licensedDevices = 0;
 
-  LegacyAb();
+  LegacyAb(AbModel owner) : super(owner);
 
   @override
   AbProfile? sharedProfile() {
@@ -1005,24 +1255,29 @@ class LegacyAb extends BaseAb {
   }
 
   @override
-  Future<bool> pullAbImpl({quiet = false}) async {
+  Future<bool> pullAbImpl(
+      {quiet = false, required SessionRequest request}) async {
     bool ret = false;
-    final api = "${await bind.mainGetApiServer()}/api/ab";
-    int? statusCode;
+    final owner = _owner!;
+    final api = "${await owner._api.getApiServer()}/api/ab";
+    owner._ensureCurrent(request);
     try {
-      var authHeaders = getHttpHeaders();
-      authHeaders['Content-Type'] = "application/json";
-      authHeaders['Accept-Encoding'] = "gzip";
-      final resp = await http.get(Uri.parse(api), headers: authHeaders);
-      statusCode = resp.statusCode;
-      if (resp.body.toLowerCase() == "null") {
+      final headers = <String, String>{
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip'
+      };
+      final result =
+          await owner._httpGet(Uri.parse(api), request, headers: headers);
+      owner._ensureCurrent(request);
+      final responseBody = result.body;
+      if (responseBody.toLowerCase() == "null") {
         // normal reply, empty ab return null
         tags.clear();
         tagColors.clear();
         peers.clear();
-      } else if (resp.body.isNotEmpty) {
+      } else if (responseBody.isNotEmpty) {
         Map<String, dynamic> json =
-            _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeRespMap(responseBody, result.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         } else if (json.containsKey('data')) {
@@ -1037,16 +1292,15 @@ class LegacyAb extends BaseAb {
           ret = true;
         }
       }
+    } on _StaleAbPull {
+      rethrow;
+    } on _AbAuthFailure {
+      rethrow;
     } catch (err) {
+      if (!owner._isCurrent(request)) throw const _StaleAbPull();
       if (!quiet) {
         pullError.value =
-            '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
-      }
-    } finally {
-      if (pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+            '${owner._api.translateText('pull_ab_failed_tip')}: ${owner._api.translateText(err.toString())}';
       }
     }
     return ret;
@@ -1362,7 +1616,7 @@ class Ab extends BaseAb {
   late final bool personal;
   bool get emtpy => peers.isEmpty && tags.isEmpty;
 
-  Ab(this.profile, this.personal);
+  Ab(this.profile, this.personal, AbModel owner) : super(owner);
 
   @override
   String name() {
@@ -1385,8 +1639,8 @@ class Ab extends BaseAb {
 
   @override
   bool isFull() {
-    return gFFI.abModel._maxPeerOneAb > 0 &&
-        peers.length >= gFFI.abModel._maxPeerOneAb;
+    final max = _owner?._maxPeerOneAb ?? 0;
+    return max > 0 && peers.length >= max;
   }
 
   @override
@@ -1409,17 +1663,21 @@ class Ab extends BaseAb {
   }
 
   @override
-  Future<bool> pullAbImpl({quiet = false}) async {
+  Future<bool> pullAbImpl(
+      {quiet = false, required SessionRequest request}) async {
+    final owner = _owner!;
     bool ret = true;
     List<Peer> tmpPeers = [];
-    if (!await _fetchPeers(tmpPeers, quiet: quiet)) {
+    if (!await _fetchPeers(tmpPeers, quiet: quiet, request: request)) {
       ret = false;
     }
+    owner._ensureCurrent(request);
     peers.value = tmpPeers;
     List<AbTag> tmpTags = [];
-    if (!await _fetchTags(tmpTags, quiet: quiet)) {
+    if (!await _fetchTags(tmpTags, quiet: quiet, request: request)) {
       ret = false;
     }
+    owner._ensureCurrent(request);
     tags.value = tmpTags.map((e) => e.name).toList();
     Map<String, int> tmpTagColors = {};
     for (var t in tmpTags) {
@@ -1429,9 +1687,11 @@ class Ab extends BaseAb {
     return ret;
   }
 
-  Future<bool> _fetchPeers(List<Peer> tmpPeers, {quiet = false}) async {
-    final api = "${await bind.mainGetApiServer()}/api/ab/peers";
-    int? statusCode;
+  Future<bool> _fetchPeers(List<Peer> tmpPeers,
+      {quiet = false, required SessionRequest request}) async {
+    final owner = _owner!;
+    final api = "${await owner._api.getApiServer()}/api/ab/peers";
+    owner._ensureCurrent(request);
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
@@ -1449,18 +1709,17 @@ class Ab extends BaseAb {
               'pageSize': pageSize.toString(),
               'ab': profile.guid,
             });
-        var headers = getHttpHeaders();
-        headers['Content-Type'] = "application/json";
+        final headers = <String, String>{'Content-Type': 'application/json'};
         _setEmptyBody(headers);
-        final resp = await http.post(uri, headers: headers);
-        statusCode = resp.statusCode;
+        final result =
+            await owner._httpPost(uri, request, headers: headers);
         Map<String, dynamic> json =
-            _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeRespMap(result.body, result.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }
-        if (resp.statusCode != 200) {
-          throw 'HTTP ${resp.statusCode}';
+        if (result.statusCode != 200) {
+          throw 'HTTP ${result.statusCode}';
         }
         if (json.containsKey('total')) {
           if (total == 0) total = json['total'];
@@ -1480,25 +1739,27 @@ class Ab extends BaseAb {
           }
         }
       } while (current * pageSize < total);
+      owner._ensureCurrent(request);
       return true;
+    } on _StaleAbPull {
+      rethrow;
+    } on _AbAuthFailure {
+      rethrow;
     } catch (err) {
+      if (!owner._isCurrent(request)) throw const _StaleAbPull();
       if (!quiet) {
         pullError.value =
-            '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
-      }
-    } finally {
-      if (pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+            '${owner._api.translateText('pull_ab_failed_tip')}: ${owner._api.translateText(err.toString())}';
       }
     }
     return false;
   }
 
-  Future<bool> _fetchTags(List<AbTag> tmpTags, {quiet = false}) async {
-    final api = "${await bind.mainGetApiServer()}/api/ab/tags/${profile.guid}";
-    int? statusCode;
+  Future<bool> _fetchTags(List<AbTag> tmpTags,
+      {quiet = false, required SessionRequest request}) async {
+    final owner = _owner!;
+    final api = "${await owner._api.getApiServer()}/api/ab/tags/${profile.guid}";
+    owner._ensureCurrent(request);
     try {
       var uri0 = Uri.parse(api);
       var uri = Uri(
@@ -1507,15 +1768,13 @@ class Ab extends BaseAb {
         path: uri0.path,
         port: uri0.port,
       );
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      final headers = <String, String>{'Content-Type': 'application/json'};
       _setEmptyBody(headers);
-      final resp = await http.post(uri, headers: headers);
-      statusCode = resp.statusCode;
+      final result = await owner._httpPost(uri, request, headers: headers);
       List<dynamic> json =
-          _jsonDecodeRespList(decode_http_response(resp), resp.statusCode);
-      if (resp.statusCode != 200) {
-        throw 'HTTP ${resp.statusCode}';
+          _jsonDecodeRespList(result.body, result.statusCode);
+      if (result.statusCode != 200) {
+        throw 'HTTP ${result.statusCode}';
       }
 
       for (final d in json) {
@@ -1528,16 +1787,15 @@ class Ab extends BaseAb {
         }
       }
       return true;
+    } on _StaleAbPull {
+      rethrow;
+    } on _AbAuthFailure {
+      rethrow;
     } catch (err) {
+      if (!owner._isCurrent(request)) throw const _StaleAbPull();
       if (!quiet) {
         pullError.value =
-            '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
-      }
-    } finally {
-      if (pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+            '${owner._api.translateText('pull_ab_failed_tip')}: ${owner._api.translateText(err.toString())}';
       }
     }
     return false;
@@ -1947,7 +2205,8 @@ class DummyAb extends BaseAb {
   }
 
   @override
-  Future<bool> pullAbImpl({quiet = false}) async {
+  Future<bool> pullAbImpl(
+      {quiet = false, required SessionRequest request}) async {
     return false;
   }
 

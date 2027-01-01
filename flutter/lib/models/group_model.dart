@@ -8,6 +8,52 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'dart:convert';
 import '../utils/http_service.dart' as http;
+import 'session_auth.dart';
+
+class GroupApi {
+  const GroupApi();
+
+  bool get disabled => bind.isDisableGroupPanel();
+  bool get isLogin => gFFI.userModel.isLogin;
+  String get networkError => gFFI.userModel.networkError.value;
+  String get userName => gFFI.userModel.userName.value;
+  String get accessToken => bind.mainGetLocalOption(key: 'access_token');
+  Future<String> getApiServer() => bind.mainGetApiServer();
+
+  Future<http.Response> get(Uri uri, String token) {
+    return http.get(uri, headers: {'Authorization': 'Bearer $token'});
+  }
+
+  Future<void> resetSessionIfCurrent(String token) {
+    return gFFI.userModel.resetIfTokenCurrent(token, resetOther: true);
+  }
+
+  void notifyLoad() {
+    platformFFI.tryHandle({'name': LoadEvent.group});
+  }
+
+  void saveCache(String json) {
+    bind.mainSaveGroup(json: json);
+  }
+
+  Future<String> loadCache() => bind.mainLoadGroup();
+
+  Future<void> clearCache() async {
+    await bind.mainClearGroup();
+  }
+
+  String translateText(String key) => translate(key);
+}
+
+class _GroupAuthFailure implements Exception {
+  final SessionRequest request;
+
+  const _GroupAuthFailure(this.request);
+}
+
+class _StaleGroupPull implements Exception {
+  const _StaleGroupPull();
+}
 
 class GroupModel {
   final RxBool groupLoading = false.obs;
@@ -19,9 +65,13 @@ class GroupModel {
   final RxString selectedAccessibleItemName = ''.obs;
   final RxString searchAccessibleItemNameText = ''.obs;
   WeakReference<FFI> parent;
+  final GroupApi _api;
+  final SessionRequestGuard _sessionGuard = SessionRequestGuard();
+  String? _boundToken;
+  SessionRequest? _activePull;
+  SessionRequest? _loadingRequest;
   var initialized = false;
   var _cacheLoadOnceFlag = false;
-  var _statusCode = 200;
 
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
@@ -29,57 +79,114 @@ class GroupModel {
 
   late final Peers peersModel;
 
-  GroupModel(this.parent) {
+  GroupModel(this.parent, {GroupApi api = const GroupApi()}) : _api = api {
     peersModel = Peers(
         name: PeersModelName.group,
         getInitPeers: () => peers,
         loadEvent: LoadEvent.group);
   }
 
+  bool _isCurrent(SessionRequest request) =>
+      _sessionGuard.isCurrent(request, _api.accessToken);
+
+  void _clearSessionState() {
+    _activePull = null;
+    _loadingRequest = null;
+    groupLoading.value = false;
+    initialized = false;
+    groupLoadError.value = '';
+    deviceGroups.clear();
+    users.clear();
+    peers.clear();
+    selectedAccessibleItemName.value = '';
+  }
+
+  void _ensureBoundToken(String token) {
+    if (_boundToken == token) return;
+    _sessionGuard.invalidate();
+    _boundToken = token;
+    _clearSessionState();
+  }
+
+  void onAuthSessionChanged(String token) {
+    _sessionGuard.invalidate();
+    _boundToken = token;
+    _clearSessionState();
+  }
+
   Future<void> pull({force = true, quiet = false}) async {
-    if (bind.isDisableGroupPanel()) return;
-    if (!gFFI.userModel.isLogin || groupLoading.value) return;
-    if (gFFI.userModel.networkError.isNotEmpty) return;
+    final token = _api.accessToken;
+    if (token.isEmpty) {
+      _ensureBoundToken('');
+      return;
+    }
+    _ensureBoundToken(token);
+    if (_api.disabled) return;
+    if (!_api.isLogin) return;
+    if (_api.networkError.isNotEmpty) return;
     if (!force && initialized) return;
-    if (!quiet) {
+    final request = _sessionGuard.capture(token);
+    if (_activePull != null && _isCurrent(_activePull!)) return;
+    _activePull = request;
+    final ownsLoading = !quiet;
+    if (ownsLoading) {
+      _loadingRequest = request;
       groupLoading.value = true;
       groupLoadError.value = "";
     }
     try {
-      await _pull();
+      await _pull(request);
+      if (!_isCurrent(request)) return;
       _tryHandlePullError();
+    } on _StaleGroupPull {
+      return;
+    } on _GroupAuthFailure catch (failure) {
+      if (_isCurrent(failure.request)) {
+        groupLoading.value = false;
+        _loadingRequest = null;
+        await _api.resetSessionIfCurrent(failure.request.token);
+      }
+      return;
     } catch (e) {
-      print("pull accessibles error: $e");
+      if (_isCurrent(request)) {
+        print("pull accessibles error: $e");
+      }
+      return;
+    } finally {
+      if (identical(_activePull, request)) {
+        _activePull = null;
+      }
+      if (identical(_loadingRequest, request)) {
+        _loadingRequest = null;
+        groupLoading.value = false;
+      }
     }
-    groupLoading.value = false;
+    if (!_isCurrent(request)) return;
     initialized = true;
-    platformFFI.tryHandle({'name': LoadEvent.group});
-    if (_statusCode == 401) {
-      gFFI.userModel.reset(resetOther: true);
-    } else {
-      _saveCache();
-    }
+    _api.notifyLoad();
+    _saveCache(request);
   }
 
-  Future<void> _pull() async {
+  Future<void> _pull(SessionRequest request) async {
     List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
-    if (!await _getDeviceGroups(tmpDeviceGroups)) {
+    if (!await _getDeviceGroups(tmpDeviceGroups, request)) {
       // old hbbs doesn't support this api
       // return;
     }
     tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
     List<UserPayload> tmpUsers = List.empty(growable: true);
-    if (!await _getUsers(tmpUsers)) {
+    if (!await _getUsers(tmpUsers, request)) {
       return;
     }
     List<Peer> tmpPeers = List.empty(growable: true);
-    if (!await _getPeers(tmpPeers)) {
+    if (!await _getPeers(tmpPeers, request)) {
       return;
     }
+    if (!_isCurrent(request)) throw const _StaleGroupPull();
     deviceGroups.value = tmpDeviceGroups;
     // me first
-    var index = tmpUsers
-        .indexWhere((user) => user.name == gFFI.userModel.userName.value);
+    var index =
+        tmpUsers.indexWhere((user) => user.name == _api.userName);
     if (index != -1) {
       var user = tmpUsers.removeAt(index);
       tmpUsers.insert(0, user);
@@ -100,9 +207,30 @@ class GroupModel {
     _callbackPeerUpdate();
   }
 
-  Future<bool> _getDeviceGroups(
-      List<DeviceGroupPayload> tmpDeviceGroups) async {
-    final api = "${await bind.mainGetApiServer()}/api/device-group/accessible";
+  Future<SessionHttpResult> _get(Uri uri, SessionRequest request) async {
+    if (!_isCurrent(request)) throw const _StaleGroupPull();
+    final http.Response response;
+    try {
+      response = await _api.get(uri, request.token);
+    } catch (_) {
+      if (!_isCurrent(request)) throw const _StaleGroupPull();
+      rethrow;
+    }
+    if (!_isCurrent(request)) throw const _StaleGroupPull();
+    final result = SessionHttpResult(
+      request: request,
+      statusCode: response.statusCode,
+      body: decode_http_response(response),
+    );
+    if (result.action == SessionResponseAction.invalidSession) {
+      throw _GroupAuthFailure(request);
+    }
+    return result;
+  }
+
+  Future<bool> _getDeviceGroups(List<DeviceGroupPayload> tmpDeviceGroups,
+      SessionRequest request) async {
+    final api = "${await _api.getApiServer()}/api/device-group/accessible";
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
@@ -119,15 +247,14 @@ class GroupModel {
               'current': current.toString(),
               'pageSize': pageSize.toString(),
             });
-        final resp = await http.get(uri, headers: getHttpHeaders());
-        _statusCode = resp.statusCode;
+        final result = await _get(uri, request);
         Map<String, dynamic> json =
-            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeResp(result.body, result.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }
-        if (resp.statusCode != 200) {
-          throw 'HTTP ${resp.statusCode}';
+        if (result.statusCode != 200) {
+          throw 'HTTP ${result.statusCode}';
         }
         if (json.containsKey('total')) {
           if (total == 0) total = json['total'];
@@ -148,8 +275,14 @@ class GroupModel {
         }
       } while (current * pageSize < total);
       return true;
+    } on _GroupAuthFailure {
+      rethrow;
+    } on _StaleGroupPull {
+      rethrow;
     } catch (err) {
-      debugPrint('get accessible device groups: $err');
+      if (_isCurrent(request)) {
+        debugPrint('get accessible device groups: $err');
+      }
       // old hbbs doesn't support this api
       // groupLoadError.value =
       //     '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
@@ -157,8 +290,9 @@ class GroupModel {
     return false;
   }
 
-  Future<bool> _getUsers(List<UserPayload> tmpUsers) async {
-    final api = "${await bind.mainGetApiServer()}/api/users";
+  Future<bool> _getUsers(
+      List<UserPayload> tmpUsers, SessionRequest request) async {
+    final api = "${await _api.getApiServer()}/api/users";
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
@@ -177,22 +311,22 @@ class GroupModel {
               'accessible': '',
               'status': '1',
             });
-        final resp = await http.get(uri, headers: getHttpHeaders());
-        _statusCode = resp.statusCode;
+        final result = await _get(uri, request);
         Map<String, dynamic> json =
-            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeResp(result.body, result.statusCode);
         if (json.containsKey('error')) {
           if (json['error'] == 'Admin required!' ||
               json['error']
                   .toString()
                   .contains('ambiguous column name: status')) {
-            throw translate('upgrade_rustdesk_server_pro_to_{1.1.10}_tip');
+            throw _api.translateText(
+                'upgrade_rustdesk_server_pro_to_{1.1.10}_tip');
           } else {
             throw json['error'];
           }
         }
-        if (resp.statusCode != 200) {
-          throw 'HTTP ${resp.statusCode}';
+        if (result.statusCode != 200) {
+          throw 'HTTP ${result.statusCode}';
         }
         if (json.containsKey('total')) {
           if (total == 0) total = json['total'];
@@ -213,17 +347,24 @@ class GroupModel {
         }
       } while (current * pageSize < total);
       return true;
+    } on _GroupAuthFailure {
+      rethrow;
+    } on _StaleGroupPull {
+      rethrow;
     } catch (err) {
-      debugPrint('get accessible users: $err');
-      groupLoadError.value =
-          '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+      if (_isCurrent(request)) {
+        debugPrint('get accessible users: $err');
+        groupLoadError.value =
+            '${_api.translateText('pull_group_failed_tip')}: ${_api.translateText(err.toString())}';
+      }
     }
     return false;
   }
 
-  Future<bool> _getPeers(List<Peer> tmpPeers) async {
+  Future<bool> _getPeers(
+      List<Peer> tmpPeers, SessionRequest request) async {
     try {
-      final api = "${await bind.mainGetApiServer()}/api/peers";
+      final api = "${await _api.getApiServer()}/api/peers";
       var uri0 = Uri.parse(api);
       final pageSize = 100;
       var total = 0;
@@ -242,16 +383,14 @@ class GroupModel {
             path: uri0.path,
             port: uri0.port,
             queryParameters: queryParameters);
-        final resp = await http.get(uri, headers: getHttpHeaders());
-        _statusCode = resp.statusCode;
-
+        final result = await _get(uri, request);
         Map<String, dynamic> json =
-            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+            _jsonDecodeResp(result.body, result.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
         }
-        if (resp.statusCode != 200) {
-          throw 'HTTP ${resp.statusCode}';
+        if (result.statusCode != 200) {
+          throw 'HTTP ${result.statusCode}';
         }
         if (json.containsKey('total')) {
           if (total == 0) total = json['total'];
@@ -273,10 +412,16 @@ class GroupModel {
         }
       } while (current * pageSize < total);
       return true;
+    } on _GroupAuthFailure {
+      rethrow;
+    } on _StaleGroupPull {
+      rethrow;
     } catch (err) {
-      debugPrint('get accessible peers: $err');
-      groupLoadError.value =
-          '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+      if (_isCurrent(request)) {
+        debugPrint('get accessible peers: $err');
+        groupLoadError.value =
+            '${_api.translateText('pull_group_failed_tip')}: ${_api.translateText(err.toString())}';
+      }
     }
     return false;
   }
@@ -294,15 +439,16 @@ class GroupModel {
     }
   }
 
-  void _saveCache() {
+  void _saveCache(SessionRequest request) {
+    if (!_isCurrent(request)) return;
     try {
       final map = (<String, dynamic>{
-        "access_token": bind.mainGetLocalOption(key: 'access_token'),
+        "access_token": request.token,
         "device_groups": deviceGroups.map((e) => e.toGroupCacheJson()).toList(),
         "users": users.map((e) => e.toGroupCacheJson()).toList(),
         'peers': peers.map((e) => e.toGroupCacheJson()).toList()
       });
-      bind.mainSaveGroup(json: jsonEncode(map));
+      _api.saveCache(jsonEncode(map));
     } catch (e) {
       debugPrint('group save:$e');
     }
@@ -312,12 +458,15 @@ class GroupModel {
     try {
       if (_cacheLoadOnceFlag || groupLoading.value || initialized) return;
       _cacheLoadOnceFlag = true;
-      final access_token = bind.mainGetLocalOption(key: 'access_token');
-      if (access_token.isEmpty) return;
-      final cache = await bind.mainLoadGroup();
-      if (groupLoading.value) return;
+      final accessToken = _api.accessToken;
+      if (accessToken.isEmpty) return;
+      _ensureBoundToken(accessToken);
+      final request = _sessionGuard.capture(accessToken);
+      final cache = await _api.loadCache();
+      if (groupLoading.value || !_isCurrent(request)) return;
       final data = jsonDecode(cache);
-      if (data == null || data['access_token'] != access_token) return;
+      if (data == null || data['access_token'] != accessToken) return;
+      if (!_isCurrent(request)) return;
       deviceGroups.clear();
       users.clear();
       peers.clear();
@@ -343,13 +492,10 @@ class GroupModel {
   }
 
   reset() async {
-    initialized = false;
-    groupLoadError.value = '';
-    deviceGroups.clear();
-    users.clear();
-    peers.clear();
-    selectedAccessibleItemName.value = '';
-    await bind.mainClearGroup();
+    _sessionGuard.invalidate();
+    _boundToken = null;
+    _clearSessionState();
+    await _api.clearCache();
   }
 
   void _callbackPeerUpdate() {
