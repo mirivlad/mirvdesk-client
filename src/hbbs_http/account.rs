@@ -1,6 +1,6 @@
 use super::HbbHttpResponse;
 use crate::hbbs_http::create_http_client_with_url;
-use hbb_common::{config::LocalConfig, log, ResultType};
+use hbb_common::{log, ResultType};
 use serde_derive::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
@@ -251,7 +251,7 @@ impl OidcSession {
         op: String,
         id: String,
         uuid: String,
-        remember_me: bool,
+        _remember_me: bool,
         auth_attempt: u64,
     ) {
         let auth_request_res = Self::auth(&api_server, &op, &id, &uuid);
@@ -300,24 +300,6 @@ impl OidcSession {
                     let mut session = OIDC_SESSION.write().unwrap();
                     if !session.is_current_auth_attempt(auth_attempt) {
                         return;
-                    }
-                    if auth_body.r#type == "access_token" {
-                        if remember_me {
-                            LocalConfig::set_option(
-                                "access_token".to_owned(),
-                                auth_body.access_token.clone(),
-                            );
-                            LocalConfig::set_option(
-                                "user_info".to_owned(),
-                                serde_json::json!({
-                                    "name": auth_body.user.name,
-                                    "display_name": auth_body.user.display_name,
-                                    "avatar": auth_body.user.avatar,
-                                    "status": auth_body.user.status
-                                })
-                                .to_string(),
-                            );
-                        }
                     }
                     session.set_state(LOGIN_ACCOUNT_AUTH, "".to_owned());
                     session.auth_body = Some(auth_body);
