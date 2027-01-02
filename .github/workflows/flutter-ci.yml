@@ -326,3 +326,88 @@ jobs:
         run: |
           cargo check --locked --lib \
             --features hwcodec,flutter,unix-file-copy-paste
+
+  windows-toolchain-check:
+    runs-on: ${{ matrix.job.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - { os: windows-2022, arch: x64, version: "3.24.5" }
+          - { os: windows-11-arm, arch: arm64, version: "3.44.9" }
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: false
+
+      - name: Install and verify Flutter SDK
+        shell: pwsh
+        run: |
+          ./.github/scripts/install-flutter-windows.ps1 `
+            -Version '${{ matrix.job.version }}' `
+            -Arch '${{ matrix.job.arch }}'
+
+      - name: Verify installed Flutter and Dart on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedHost = if ('${{ matrix.job.arch }}' -eq 'arm64') { 'ARM64' } else { 'AMD64' }
+          if ($env:PROCESSOR_ARCHITECTURE -ne $expectedHost) {
+            throw "Host architecture mismatch: expected $expectedHost, got $env:PROCESSOR_ARCHITECTURE"
+          }
+          $flutterRoot = $env:FLUTTER_ROOT
+          if ([string]::IsNullOrWhiteSpace($flutterRoot) -or -not (Test-Path -LiteralPath $flutterRoot -PathType Container)) {
+            throw "FLUTTER_ROOT is missing or invalid: $flutterRoot"
+          }
+          $flutterCmd = Get-Command flutter.bat -ErrorAction Stop
+          $dartCmd = Get-Command dart.bat -ErrorAction Stop
+          if (-not $flutterCmd.Source.StartsWith($flutterRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "flutter.bat resolved outside FLUTTER_ROOT: $($flutterCmd.Source)"
+          }
+          if (-not $dartCmd.Source.StartsWith($flutterRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "dart.bat resolved outside FLUTTER_ROOT: $($dartCmd.Source)"
+          }
+          $flutterVersion = (& flutter.bat --version 2>&1 | Out-String)
+          Write-Host $flutterVersion
+          if ($LASTEXITCODE -ne 0) { throw "flutter --version failed with exit code $LASTEXITCODE" }
+          $dartVersion = (& dart.bat --version 2>&1 | Out-String).Trim()
+          Write-Host $dartVersion
+          if ($LASTEXITCODE -ne 0) { throw "dart --version failed with exit code $LASTEXITCODE" }
+          $expectedDartMarker = if ('${{ matrix.job.arch }}' -eq 'arm64') { 'windows_arm64' } else { 'windows_x64' }
+          if ($dartVersion -notmatch $expectedDartMarker) {
+            throw "Expected $expectedDartMarker Dart SDK, got: $dartVersion"
+          }
+          $engineFolder = if ('${{ matrix.job.arch }}' -eq 'arm64') { 'windows-arm64-release' } else { 'windows-x64-release' }
+          $engineDll = Join-Path $flutterRoot "bin\cache\artifacts\engine\$engineFolder\flutter_windows.dll"
+          if (-not (Test-Path -LiteralPath $engineDll -PathType Leaf)) {
+            throw "Expected engine artifacts missing: $engineDll"
+          }
+
+  macos-runtime-check:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-14]
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: false
+
+      - name: Install and verify macOS build runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install create-dmg
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkg-config
+          fi
+          command -v clang
+          clang --version
+          command -v create-dmg
+          pkg-config --version
+          xcrun --find clang
