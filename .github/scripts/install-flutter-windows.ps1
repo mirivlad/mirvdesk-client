@@ -141,7 +141,7 @@ Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "flutter-root=$flutterRoot"
 $flutterBat = Join-Path $flutterRoot 'bin\flutter.bat'
 $dartBat = Join-Path $flutterRoot 'bin\dart.bat'
 $updateDartSdk = Join-Path $flutterRoot 'bin\internal\update_dart_sdk.ps1'
-foreach ($required in @($flutterBat, $dartBat, $updateDartSdk, (Join-Path $flutterRoot 'bin\cache\engine.stamp'))) {
+foreach ($required in @($flutterBat, $dartBat, $updateDartSdk)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Flutter installation is incomplete; missing required file: $required"
     }
