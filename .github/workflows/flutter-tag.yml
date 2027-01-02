@@ -41,6 +41,16 @@ jobs:
           body: |
             MirvDesk ${{ github.ref_name }} is a self-hosted remote desktop client based on RustDesk.
 
+            **1.7.10**: Complete the 1.7.9 package set with fixed Windows and
+            macOS build environments. Windows x64 and ARM64 SDKs are
+            downloaded from the official Flutter release manifest, verified
+            by SHA-256, unpacked without relying on external unzip, and
+            checked for the expected host, Dart, engine and PE architecture.
+            macOS Intel installs create-dmg without building Homebrew LLVM
+            from source, and Apple Silicon uses the supported macos-15
+            runner. Includes the 1.7.9 session-renewal and address-book
+            login fixes below.
+
             **1.7.9**: Fix periodic account sign-out and address-book access
             after server session renewal. Only unambiguous structured auth
             failures now clear a saved session; plain proxy 401s, transport
